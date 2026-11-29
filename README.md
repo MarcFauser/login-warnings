@@ -36,7 +36,7 @@ Five checks so far:
 | `apt-updates` | Package updates offered by the package lists, by name, security updates separately, how old the lists are, installed packages that no package source offers any more (in use, or left over from an older release), config files of removed packages that can go or must stay, and the `apt purge` command for exactly what can go; packages `apt autoremove` would remove, with an `apt remove` command for exactly those. |
 | `pg-collation` | PostgreSQL databases whose collation version no longer matches glibc, with a fix script. Covers the Debian/PGDG clusters, the PostgreSQL bundled with the GitLab Linux package and PostgreSQL in Docker containers, and names any other PostgreSQL server on the host as not checked. |
 | `ssh-password` | Whether the SSH server accepts password logins, where the setting comes from, and how to allow keys only. |
-| `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; red when one of the files came with a security update. |
+| `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; red when one of the files or the kernel came with a security update. |
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
 
 ## How it works
@@ -505,9 +505,33 @@ here; `apt-updates` names it.
 
 `restart-check --details` lists every process with the replaced files it uses.
 
+### The kernel
+
+A newer kernel runs only after a reboot, and a reboot starts the kernel the boot loader is set
+to, which need not be the newest. The check compares three: the running kernel (`uname -r`), the
+newest of the kernel images in `/boot` (1 MB or more, as `needrestart` counts them), and the one
+the boot loader starts next:
+
+- With GRUB: `next_entry` from `grubenv` if it is set (`grub-reboot`, one boot only), else the
+  default that `grub.cfg` sets from `GRUB_DEFAULT`, which for `saved` is `saved_entry`
+  (`grub-set-default`). The entry is looked up in `grub.cfg` the way GRUB does, by index, id or
+  title, with `>` into a submenu, and its `linux` line names the kernel. A pin of
+  `proxmox-boot-tool` reaches GRUB as `GRUB_DEFAULT` and is named as such.
+- Where `proxmox-boot-tool` keeps the kernels on ESPs (`/etc/kernel/proxmox-boot-uuids`), its pin
+  for the next boot, else its pin. Without a pin, which kernel boots next is not read.
+
+When a reboot starts another kernel than the running one, the section names it (`Restart needed:
+kernel`), with the rest of what needs a restart, which a reboot covers too. A boot loader set to
+an older kernel than the newest gets a line of its own and turns the section orange, also when it
+is set to the running one and a reboot would change nothing. On x86 the check also reads the
+version string in the image of the running release (the bzImage header, as `needrestart` does):
+a Debian kernel update keeps the release, so a build that differs from the running one (`uname
+-v`) needs a reboot as well. The kernel's package from a security archive turns the section red,
+like a library. A container has no kernel images; its host checks its own.
+
 Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file that is changed in
-place instead of replaced, and whether the running kernel is older than the installed one. The
-result is the state when the check last ran: after restarting something by hand, run
+place instead of replaced, and what systemd-boot starts where `proxmox-boot-tool` does not manage
+it. The result is the state when the check last ran: after restarting something by hand, run
 `restart-check`.
 
 | State | Section |
@@ -516,6 +540,8 @@ result is the state when the check last ran: after restarting something by hand,
 | something does | `Restart needed: 2 services, systemd, 1 user`, the lists and commands above (orange) |
 | a replaced file came with a security update | the same, with `security updates that the running programs do not have yet:` and the packages (red) |
 | only processes in containers do | `none`, with a line that counts them (green) |
+| a reboot starts another kernel | `Restart needed: kernel`, e.g. `kernel: 7.0.14-30-pve runs, a reboot starts 7.3.6-1-pve` (orange; red when the kernel came with a security update) |
+| the boot loader is set to an older kernel than the newest | `the boot loader starts …, not the newest installed …` with where that comes from (orange, also under `none`) |
 | no process could be read | `Restart needed: CHECK FAILED`, then the last successful result (orange); exit status 1 |
 
 ## zvol-links: links of ZFS volumes

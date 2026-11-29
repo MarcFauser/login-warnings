@@ -894,3 +894,37 @@ removed. Read only on three more hosts: a second Docker host (OK), the GitLab ho
 
 Version 7.1.0, chosen by the user: the same check for one more kind of cluster, like GitLab's in
 3.4.0.
+
+## 2026-11-29 - 7.2.0: the kernel
+
+The user installed a new kernel on a Proxmox Backup Server, and the login said no reboot was
+needed. Nothing compared the running kernel with the installed ones: `restart` sees files that
+running programs map, and the kernel is none of those. Its own header said so, and the README
+listed it under "not seen". On that host the gap was older than the new kernel: it ran 7.0.14-30
+while 7.0.14-31 and 7.3.6-1 were installed, so a reboot had been due before.
+
+`needrestart` was read first (`Kernel.pm` and `Kernel/Linux.pm`, raw): it reads the version string
+from the bzImage header on x86 and compares the running release with the newest image, and the
+running build (`uname -v`) with the string in that image, which catches a kernel rebuilt under the
+same name. It does not look at what the boot loader starts. The user wanted that as well, and not
+only for Proxmox VE: a pinned older kernel should be a warning. On the host, GRUB booted with
+`GRUB_DEFAULT=0` and an empty `grubenv`; `grub.cfg` boots `next_entry` once, else its default; and
+`proxmox-boot-tool`'s pin turns, on a GRUB system, into `GRUB_DEFAULT` plus `update-grub`
+(`set_grub_default` in its functions, read on the host). So the check reads GRUB: `next_entry`,
+else the default, else `saved_entry`, and finds the entry in `grub.cfg` by index, id or title, with
+`>` into a submenu, as GRUB does. Where `proxmox-boot-tool` keeps the kernels on ESPs, its pins
+decide; without one the check says it does not know which kernel boots next. systemd-boot outside
+`proxmox-boot-tool` is not read; no host here uses it.
+
+Tested with seventeen fake cases on top of the earlier ones, with kernel images that carry a real
+bzImage header (the offset of the host's images) and a `grub.cfg` in the host's shape: the host
+as measured, all current, a default pinned by id path, a pin to the running kernel, `grub-reboot`
+by index, `GRUB_DEFAULT=saved` by title and without a saved entry, a Debian kernel rebuilt under
+the same name and the same build as a control, an arm64 image with x86 bytes that must stay
+unread, the ESP mode with and without pins, a kernel from a security archive, the kernel with a
+service, memtest as GRUB's default, an image under 1 MB and a default by title. Fourteen new copies
+with one rule taken out fail there, and the three earlier copies whose lines had moved were
+adjusted. On the host, from a temporary copy: "kernel: 7.0.14-30-pve runs, a reboot starts
+7.3.6-1-pve" in 751 ms, the real result file untouched.
+
+Version 7.2.0, chosen by the user: a new capability of an existing check, like 6.1.0.

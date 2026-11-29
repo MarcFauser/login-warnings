@@ -27,8 +27,17 @@
 # from a security archive (apt-cache policy, "-security/" in the source of the installed
 # version); then the running programs do not have that security fix yet.
 #
-# Not seen: scripts of interpreters (Python, Perl) whose modules changed, and a file changed in
-# place instead of replaced. The running kernel is not compared with the installed one.
+# The kernel: a newer one installed runs only after a reboot, and a reboot starts the one the
+# boot loader is set to, which need not be the newest. The check compares the running kernel
+# (uname -r) with the kernel images in /boot and with what GRUB starts next (next_entry, else
+# its default, else saved_entry, resolved in grub.cfg to the entry's linux line), or, where
+# proxmox-boot-tool keeps the kernels on ESPs, with its pin. A boot loader set to an older
+# kernel than the newest is a warning of its own. On x86 it also reads the version string in
+# the image of the running release, as needrestart does: a kernel rebuilt under the same name
+# (a Debian security update) runs only after a reboot as well.
+#
+# Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file changed in place
+# instead of replaced, and what systemd-boot starts outside proxmox-boot-tool.
 #
 # Runs after every boot, dpkg run and apt update (login-warnings). Run it by hand at any time,
 # as root, also after restarting something; --details lists every process with its files.
@@ -43,6 +52,11 @@ FILE=$DIR/restart
 LAST=$DIR/.restart.last
 # Read for the processes, their mappings, cgroups and root directories.
 PROC=/proc
+# Read for the kernels and for what the boot loader starts next.
+BOOT=/boot
+GRUB_CFG=/boot/grub/grub.cfg
+GRUB_ENV=/boot/grub/grubenv
+KERNEL_ETC=/etc/kernel
 
 usage()
 {
@@ -275,6 +289,217 @@ count_careful=$(printf '%s' "$careful_services" | grep -c .)
 count_users=$(printf '%s' "$users" | grep -c .)
 count_vms=$(printf '%s' "$vms" | grep -c .)
 
+# The version string a kernel image carries, read as needrestart does on x86: the bzImage
+# header ("HdrS" at 0x202) holds at 0x20e the offset, from 0x200, of a string ending in NUL.
+image_version()
+{
+    [ "$(dd if="$1" bs=1 skip=514 count=4 2>/dev/null)" = HdrS ] || return 0
+    off=$(od -An -t u2 -j 526 -N 2 "$1" 2>/dev/null | tr -d ' ')
+    case $off in
+        '' | *[!0-9]*) return 0 ;;
+    esac
+    dd if="$1" bs=1 skip=$((512 + off)) count=512 2>/dev/null | tr '\0' '\n' | sed -n 1p
+}
+
+# The value of a variable in GRUB's environment block (name=value lines, padded with #).
+grub_env()
+{
+    sed -n "s/^$1=//p" "$GRUB_ENV" 2>/dev/null | sed -n 1p
+}
+
+# The kernel release that the GRUB menu entry $1 starts, in GRUB's own syntax for "default": an
+# index, an id or a title, with ">" into a submenu. Read from grub.cfg: the entries in order,
+# each with its title, its id and its first linux line. Nothing if the entry is not found, is a
+# submenu, or starts no Linux kernel (memtest).
+grub_entry_kernel()
+{
+    awk -v spec="$1" -v q="'" '
+        function first_quoted(s,    a, as, al, b, bs, bl)
+        {
+            a = match(s, q "[^" q "]*" q); as = RSTART; al = RLENGTH
+            b = match(s, "\"[^\"]*\""); bs = RSTART; bl = RLENGTH
+            if (a && (!b || as < bs)) return substr(s, as + 1, al - 2)
+            if (b) return substr(s, bs + 1, bl - 2)
+            return ""
+        }
+        function after(s, key,    i)
+        {
+            i = index(s, key)
+            if (!i) return ""
+            return first_quoted(substr(s, i + length(key)))
+        }
+        { line = $0; sub(/^[ \t]+/, "", line) }
+        line ~ /^(menuentry|submenu)[ \t]/ {
+            kind = (line ~ /^submenu/) ? "submenu" : "menuentry"
+            parent = (subs > 0) ? subpath[subs] : ""
+            idx = count[parent]++
+            p = (parent == "") ? idx "" : parent ">" idx
+            rest = substr(line, length(kind) + 1)
+            title[p] = first_quoted(rest)
+            id[p] = after(rest, "$menuentry_id_option")
+            if (id[p] == "") id[p] = after(rest, "--id")
+            what[p] = kind
+            par[p] = parent
+            depth++; block[depth] = kind; bpath[depth] = p
+            if (kind == "submenu") { subs++; subpath[subs] = p }
+            next
+        }
+        line ~ /\{[ \t]*$/ { depth++; block[depth] = "other"; next }
+        line ~ /^\}[ \t]*$/ {
+            if (block[depth] == "submenu") subs--
+            depth--
+            next
+        }
+        line ~ /^linux(16|efi)?[ \t]/ {
+            for (d = depth; d > 0; d--) if (block[d] == "menuentry") break
+            if (d > 0 && !(bpath[d] in kernel)) {
+                split(line, w, /[ \t]+/)
+                k = w[2]; sub(/.*\//, "", k)
+                kernel[bpath[d]] = k
+            }
+        }
+        END {
+            n = split(spec, part, ">")
+            prefix = ""
+            for (i = 1; i <= n; i++) {
+                found = ""
+                if (part[i] ~ /^[0-9]+$/) {
+                    c = (prefix == "") ? part[i] "" : prefix ">" part[i]
+                    if (c in what) found = c
+                } else {
+                    for (c in what)
+                        if (par[c] == prefix && (id[c] == part[i] || title[c] == part[i])) { found = c; break }
+                }
+                if (found == "") exit
+                prefix = found
+            }
+            if (what[prefix] != "menuentry") exit
+            k = kernel[prefix]
+            if (k ~ /^vmlinu[xz]-/) { sub(/^vmlinu[xz]-/, "", k); print k }
+        }' "$GRUB_CFG"
+}
+
+# The kernels installed: images in /boot of 1 MB or more, as needrestart counts them. A container
+# has none; its host checks its own kernel.
+running=$(uname -r)
+kernels=$(for f in "$BOOT"/vmlinuz-* "$BOOT"/vmlinux-*
+    do
+        [ -f "$f" ] || continue
+        [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -ge 1000000 ] || continue
+        n=${f##*/}
+        printf '%s\n' "${n#vmlinu[xz]-}"
+    done | sort -uV)
+newest=$(printf '%s\n' "$kernels" | sed -n '$p')
+
+# What the boot loader starts next, and how it was found; empty when it could not be told.
+next_kernel=""
+next_from=""
+if [ -n "$newest" ]
+then
+    if [ -s "$KERNEL_ETC/proxmox-boot-uuids" ]
+    then
+        # proxmox-boot-tool keeps the kernels on ESPs and boots a pinned one, the pin for the next
+        # boot first (zz-proxmox-boot, set_systemd_boot_default, set_grub_default).
+        if [ -s "$KERNEL_ETC/next-boot-pin" ]
+        then
+            next_kernel=$(sed -n 1p "$KERNEL_ETC/next-boot-pin")
+            next_from="pinned for the next boot with proxmox-boot-tool"
+        elif [ -s "$KERNEL_ETC/proxmox-boot-pin" ]
+        then
+            next_kernel=$(sed -n 1p "$KERNEL_ETC/proxmox-boot-pin")
+            next_from="pinned with proxmox-boot-tool"
+        fi
+    elif [ -r "$GRUB_CFG" ]
+    then
+        # GRUB boots next_entry once if it is set (grub-reboot), else the default that grub.cfg
+        # sets from GRUB_DEFAULT, which for "saved" is saved_entry (grub-set-default).
+        spec=$(grub_env next_entry)
+        next_from="GRUB next_entry, for one boot"
+        if [ -z "$spec" ]
+        then
+            spec=$(sed -n 's/^[[:space:]]*set default="\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "$GRUB_CFG" \
+                | grep -vxF '${next_entry}' | sed -n 1p)
+            next_from="GRUB default"
+            if [ "$spec" = '${saved_entry}' ]
+            then
+                spec=$(grub_env saved_entry)
+                next_from="GRUB saved_entry"
+            fi
+            spec=${spec:-0}
+        fi
+        next_kernel=$(grub_entry_kernel "$spec")
+        # A pin of proxmox-boot-tool reaches GRUB as GRUB_DEFAULT
+        # (/etc/default/grub.d/proxmox-kernel-pin.cfg) and update-grub.
+        if [ -n "$next_kernel" ] && [ "$next_kernel" = "$(sed -n 1p "$KERNEL_ETC/next-boot-pin" 2>/dev/null)" ]
+        then
+            next_from="pinned for the next boot with proxmox-boot-tool"
+        elif [ -n "$next_kernel" ] && [ "$next_kernel" = "$(sed -n 1p "$KERNEL_ETC/proxmox-boot-pin" 2>/dev/null)" ]
+        then
+            next_from="pinned with proxmox-boot-tool"
+        fi
+    fi
+    [ -n "$next_kernel" ] || next_from=""
+fi
+
+# A kernel rebuilt under the same name (a Debian kernel update keeps the release): the image of
+# the running release no longer carries the running build's version (uname -v). x86 only, as the
+# header is read.
+rebuilt=0
+case $(uname -m) in
+    x86_64 | i?86)
+        if [ -n "$newest" ] && [ -f "$BOOT/vmlinuz-$running" ]
+        then
+            build=$(uname -v)
+            case $(image_version "$BOOT/vmlinuz-$running") in
+                '' | *"$build"*) ;;
+                *) rebuilt=1 ;;
+            esac
+        fi
+        ;;
+esac
+
+# A reboot is needed when it starts another kernel than the running one, or the same name in a
+# newer build; when the boot loader was not read, when a newer kernel than the running one is
+# installed. The kernel that the reboot starts is the one whose package is looked at below.
+kernel_reboot=0
+kernel_target=""
+if [ -n "$newest" ]
+then
+    if [ -n "$next_kernel" ] && [ "$next_kernel" != "$running" ]
+    then
+        kernel_reboot=1
+        kernel_target=$next_kernel
+    elif [ -z "$next_kernel" ] && [ "$newest" != "$running" ]
+    then
+        kernel_reboot=1
+        kernel_target=$newest
+    elif [ "$rebuilt" -eq 1 ]
+    then
+        kernel_reboot=1
+        kernel_target=$running
+    fi
+fi
+kernel_lines=""
+if [ "$kernel_reboot" -eq 1 ]
+then
+    if [ "$kernel_target" != "$running" ] && [ -n "$next_kernel" ]
+    then
+        kernel_text="kernel: $running runs, a reboot starts $kernel_target"
+    elif [ "$kernel_target" != "$running" ]
+    then
+        kernel_text="kernel: $running runs, $kernel_target is installed (which one boots next is not known)"
+    else
+        kernel_text="kernel: $running runs in an older build of the same name; a reboot starts the new one"
+    fi
+    kernel_lines=$(printf '%s\n' "$kernel_text" | wrap '  ')
+fi
+# A boot loader set to an older kernel than the newest: a reboot would not start that one.
+if [ -n "$next_kernel" ] && [ "$next_kernel" != "$newest" ]
+then
+    kernel_lines="$kernel_lines${kernel_lines:+
+}$(printf '%s\n' "the boot loader starts $next_kernel, not the newest installed $newest ($next_from)" | wrap '  ')"
+fi
+
 # The path in both spellings below a merged /usr; dpkg answers only for the one a package
 # recorded.
 spellings()
@@ -306,24 +531,30 @@ owners_of()
 
 # The owners of the replaced files whose installed version comes from a security archive
 # ("trixie-security/main" in apt-cache policy): a security fix that the running programs do not
-# have yet. Only files of processes counted here, not of containers.
+# have yet. Only files of processes counted here, not of containers; and the package of the
+# kernel that a reboot starts.
 security_updates=""
+owners=""
 if [ "$affected" -gt 0 ]
 then
     owners=$(printf '%s\n' "$host_files" | grep . | LC_ALL=C sort -u | while IFS= read -r f
         do
             owners_of "$f"
         done | LC_ALL=C sort -u)
-    if [ -n "$owners" ]
-    then
-        security_updates=$(printf '%s\n' $owners | LC_ALL=C timeout 60 xargs -r apt-cache \
-            -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy 2>/dev/null | awk '
-            /^[^ ]/ { pkg = $0; sub(/:.*/, "", pkg); current = 0; next }
-            /^ \*\*\* / { current = 1; next }
-            /^     [^ ]/ { current = 0; next }
-            /^        [0-9]/ { if (current && $0 ~ /-security\//) security[pkg] = 1; next }
-            END { for (p in security) print p }' | LC_ALL=C sort -u)
-    fi
+fi
+if [ "$kernel_reboot" -eq 1 ]
+then
+    owners=$(printf '%s\n%s\n' "$owners" "$(owners_of "$BOOT/vmlinuz-$kernel_target")" | grep . | LC_ALL=C sort -u)
+fi
+if [ -n "$owners" ]
+then
+    security_updates=$(printf '%s\n' $owners | LC_ALL=C timeout 60 xargs -r apt-cache \
+        -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy 2>/dev/null | awk '
+        /^[^ ]/ { pkg = $0; sub(/:.*/, "", pkg); current = 0; next }
+        /^ \*\*\* / { current = 1; next }
+        /^     [^ ]/ { current = 0; next }
+        /^        [0-9]/ { if (current && $0 ~ /-security\//) security[pkg] = 1; next }
+        END { for (p in security) print p }' | LC_ALL=C sort -u)
 fi
 count_security=$(printf '%s' "$security_updates" | grep -c .)
 
@@ -345,28 +576,49 @@ add()
 "
 }
 
-if [ "$affected" -eq 0 ]
+if [ "$count_security" -gt 0 ]
+then
+    colour=$red
+else
+    colour=$orange
+fi
+if [ "$affected" -eq 0 ] && [ "$kernel_reboot" -eq 0 ]
 then
     colour=$green
     title="Restart needed: none"
+    # A boot loader set to an older kernel is something to look at, not a restart.
+    if [ -n "$kernel_lines" ]
+    then
+        colour=$orange
+        add "$kernel_lines"
+    fi
     add "  no program of $read_count processes uses a replaced file"
-else
+elif [ "$affected" -eq 0 ]
+then
+    title="Restart needed: kernel"
+    add "$kernel_lines"
     if [ "$count_security" -gt 0 ]
     then
-        colour=$red
-    else
-        colour=$orange
+        add "  a security update that the running kernel does not have yet:"
+        add "$(printf '%s\n' "$security_updates" | tr '\n' ' ' | wrap '    ')"
     fi
+    add "  no program of $read_count processes uses a replaced file"
+else
     parts=""
+    [ "$kernel_reboot" -eq 1 ] && parts="$parts, kernel"
     [ "$((count_services + count_careful))" -gt 0 ] && parts="$parts, $(counted $((count_services + count_careful)) service)"
     [ "$systemd" -eq 1 ] && parts="$parts, systemd"
     [ "$count_users" -gt 0 ] && parts="$parts, $(counted "$count_users" user)"
     [ "$count_vms" -gt 0 ] && parts="$parts, $(counted "$count_vms" VM)"
     [ "$count_others" -gt 0 ] && parts="$parts, $(counted "$count_others" "other program")"
     title="Restart needed: ${parts#, }"
-    # When systemd itself or a service that should not be restarted on the fly is among them,
-    # a reboot is the way that covers everything.
-    if [ "$systemd" -eq 1 ] || [ "$count_careful" -gt 0 ]
+    if [ -n "$kernel_lines" ]
+    then
+        add "$kernel_lines"
+    fi
+    # When the kernel, systemd itself or a service that should not be restarted on the fly is
+    # among them, a reboot is the way that covers everything.
+    if [ "$kernel_reboot" -eq 1 ] || [ "$systemd" -eq 1 ] || [ "$count_careful" -gt 0 ]
     then
         add "  a reboot covers all of this"
     fi

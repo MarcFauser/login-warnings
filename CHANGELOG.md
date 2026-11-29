@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.2.0] - 2026-11-29
+
+### Added
+
+- `restart` names a newer kernel that only a reboot starts (`Restart needed: kernel`, with
+  the running kernel and the one a reboot starts). It reads what the boot loader starts next:
+  GRUB's `next_entry`, default or `saved_entry`, resolved in `grub.cfg` to the entry's kernel, or
+  the pins of `proxmox-boot-tool` where it keeps the kernels on ESPs. A boot loader set to an
+  older kernel than the newest gets a warning line of its own. On x86 a kernel rebuilt under the
+  same name, as Debian's kernel updates are, counts as well (the version string in the image, as
+  `needrestart` reads it). A kernel from a security archive turns the section red.
+
 ## [7.1.0] - 2026-11-26
 
 ### Added
