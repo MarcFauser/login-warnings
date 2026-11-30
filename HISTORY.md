@@ -928,3 +928,41 @@ adjusted. On the host, from a temporary copy: "kernel: 7.0.14-30-pve runs, a reb
 7.3.6-1-pve" in 751 ms, the real result file untouched.
 
 Version 7.2.0, chosen by the user: a new capability of an existing check, like 6.1.0.
+
+## 2026-11-30 - 7.3.0: the reboot flag
+
+PatchMon reported a reboot for a Proxmox VE host whose login said none. Both were right about
+what they read. PatchMon checks only whether `/run/reboot-required` exists, and the flag had been
+written the day before by Proxmox VE's kernel hook
+(`/etc/kernel/postinst.d/zzz-proxmox-reboot-required`, from `proxmox-kernel-helper`) when an
+update of the 7.0 series came in. The hook tests only whether the installed release differs from
+the running one. The host ran 7.3.6-1, the newest
+installed kernel, and GRUB would start it again (`GRUB_DEFAULT=0`, an empty `grubenv`, the first
+entry on `vmlinuz-7.3.6-1-pve`). The 7.0 series cannot go: `proxmox-ve` depends on it through
+`proxmox-default-kernel`, while 7.3 is opt-in, so every update of the 7.0 series sets the flag
+again. On the same host `dbus.postinst` turned out to set it too, on every upgrade of `dbus` while
+any `dbus-daemon` runs, whether or not the daemon's files changed.
+
+The user wanted the flag shown, with a command that removes it when it is wrong. The check judges
+only what it measures: a kernel package, recognized by the `/boot/vmlinuz-<release>` it ships
+(`dpkg -L`), against what the boot loader starts, and `dbus` against the mappings of the running
+`dbus-daemon` processes of this system. Anything else is "not judged" and gets no command:
+firmware and microcode want a reboot that the check cannot see. A kernel that only a reboot starts
+makes the flag right whatever it names, as clearing it would then hide a real reboot from every
+tool that reads it. The command runs the whole check again instead of trusting the section,
+refuses while dpkg runs (a kernel's hooks may be halfway, the boot loader not yet updated), and
+compares both files with what it read at the start, so that a writer in between is not lost.
+
+Tested with twenty-one fake states on top of the earlier ones: the host as measured, clearing it,
+a name with its architecture, a kernel reboot with the flag naming that kernel and naming only
+dbus, dbus right, wrong, wrong beside another service that uses a replaced file (the case that
+showed the first set of tests blind to a copy that took every replaced file for dbus's), and
+replaced only in a container, a package that is neither, a wrong kernel
+beside one that cannot be judged, the ESP mode without a pin, the running release on arm64 and on
+x86, a flag without a package list, a line that is no package name, dpkg running, no flag, and a
+flag that changes during the check (the fake `dpkg -L` appends to it). Twenty new copies with one
+rule taken out fail there. On the host, from a temporary copy: the real flag judged wrong
+("a reboot starts 7.3.6-1-pve (GRUB default), the kernel that runs now") in 249 ms, and a copy of
+the flag cleared; the real flag and the real result file were not written by it.
+
+Version 7.3.0, chosen by the user.

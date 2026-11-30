@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.3.0] - 2026-11-30
+
+### Added
+
+- `restart` shows the reboot flag (`/run/reboot-required`) that update tools and monitoring read,
+  with the packages it names (`/run/reboot-required.pkgs`) and a verdict: a kernel package is
+  right when a reboot starts another kernel or a new build, wrong when the boot loader starts the
+  running kernel again; `dbus` is right when a running `dbus-daemon` uses a replaced file. A kernel
+  that only a reboot starts makes the flag right, whatever it names; other packages are not
+  judged. Proxmox VE's kernel hook sets the flag for any kernel whose release is not the running
+  one, also an older one, so a host on an opt-in kernel series got it with every update of the
+  default series. A flag turns the section orange.
+- `restart-check --clear-reboot-flag` removes the flag when it is wrong for every package it
+  names, checked again at that moment, with no dpkg running and the flag unchanged during the
+  check; otherwise it says why and exits with status 1. The section offers the command where it
+  applies.
+
 ## [7.2.0] - 2026-11-29
 
 ### Added

@@ -54,7 +54,7 @@ Five checks so far:
 | `/usr/local/sbin/ssh-password-check` | The `ssh-password` check; writes `/run/login-warnings/ssh-password`. |
 | `/usr/local/sbin/pg-collation-check` | The `pg-collation` check; writes `/run/login-warnings/pg-collation`. |
 | `/usr/local/sbin/pg-collation-fix` | Runs `REINDEX DATABASE` on every affected database, then `ALTER DATABASE ... REFRESH COLLATION VERSION`. The version is only refreshed if the reindex succeeded. With `--gitlab` it works on GitLab's bundled PostgreSQL. |
-| `/usr/local/sbin/restart-check` | The `restart` check; writes `/run/login-warnings/restart`. |
+| `/usr/local/sbin/restart-check` | The `restart` check; writes `/run/login-warnings/restart`. With `--clear-reboot-flag` it removes a reboot flag that it finds wrong. |
 | `/usr/local/sbin/zvol-links-check` | The `zvol-links` check; writes `/run/login-warnings/zvol-links`. With `--repair`, the repair the unit above runs at boot. |
 | `/var/lib/login-warnings` | When the last apt update started and when it last reached a repository, and a marker while an apt update has not reached one; the latest release and when it was checked; the last zvol link repair that did something (`zvol-links-repair`); the Docker containers the last `pg-collation` check reached (`pg-collation-containers`), which the check at boot waits for. |
 
@@ -542,7 +542,55 @@ it. The result is the state when the check last ran: after restarting something 
 | only processes in containers do | `none`, with a line that counts them (green) |
 | a reboot starts another kernel | `Restart needed: kernel`, e.g. `kernel: 7.0.14-30-pve runs, a reboot starts 7.3.6-1-pve` (orange; red when the kernel came with a security update) |
 | the boot loader is set to an older kernel than the newest | `the boot loader starts …, not the newest installed …` with where that comes from (orange, also under `none`) |
+| a reboot flag that is wrong | `reboot flag (/run/reboot-required) set for: …`, `wrong: …` and `clear it: restart-check --clear-reboot-flag` (orange, also under `none`) |
+| a reboot flag that is right | the same with `right: …`, next to what needs the reboot |
+| a reboot flag that cannot be judged | the same with `not judged: …` and no command (orange) |
 | no process could be read | `Restart needed: CHECK FAILED`, then the last successful result (orange); exit status 1 |
+
+### The reboot flag
+
+Maintainer scripts write `/run/reboot-required`, with the packages that asked for it in
+`/run/reboot-required.pkgs`. Update tools and monitoring read it: unattended-upgrades reboots on
+it when it is told to, and PatchMon reports "Reboot flag file exists". Only a reboot clears it,
+as `/run` is a tmpfs. Two writers set it more often than a reboot is needed (both read on a
+Proxmox VE 9 host, 2026-11-30):
+
+- Proxmox VE's kernel hook `/etc/kernel/postinst.d/zzz-proxmox-reboot-required`
+  (`proxmox-kernel-helper`) sets it for every kernel installed whose release is not the running
+  one. It does not ask whether that kernel is newer or whether the boot loader starts it. On a
+  host that runs an opt-in kernel series, every update of the default series sets it, and the
+  default series cannot be removed: `proxmox-ve` depends on it through `proxmox-default-kernel`.
+- `dbus.postinst` sets it on every upgrade of `dbus` while any `dbus-daemon` runs, whether or not
+  the daemon's files changed.
+
+The section shows the flag with the packages it names and judges each one with what the check
+measured:
+
+| The flag names | right when | wrong when |
+| --- | --- | --- |
+| a kernel package (one that ships `/boot/vmlinuz-<release>`) | a reboot starts another kernel or a new build | the boot loader starts the running kernel again |
+| `dbus` | a running `dbus-daemon` of this system uses a replaced file | none does |
+
+A kernel that only a reboot starts makes the flag right, whatever it names. Not judged: any other
+package (firmware, microcode and the like), a kernel package when it is not known which kernel
+boots next, the running release on a system whose kernel build is not read (not x86), and a flag
+without a package list. A flag turns the section orange.
+
+```text
+Restart needed: none
+  reboot flag (/run/reboot-required) set for:
+  proxmox-kernel-7.0.14-31-pve-signed
+  wrong: a reboot starts 7.3.6-1-pve (GRUB default), the kernel that runs
+  now
+  clear it: restart-check --clear-reboot-flag
+  no program of 1032 processes uses a replaced file
+```
+
+When the flag is wrong for every package it names, the section offers
+`restart-check --clear-reboot-flag`. The command runs the check again and removes both files only
+if the flag is still wrong, no dpkg runs (a kernel's hooks may be halfway, the boot loader not yet
+updated) and neither file changed during the check. Otherwise it says why and exits with status 1.
+Monitoring that reads the flag sees the change with its next report.
 
 ## zvol-links: links of ZFS volumes
 

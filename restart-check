@@ -36,13 +36,26 @@
 # the image of the running release, as needrestart does: a kernel rebuilt under the same name
 # (a Debian security update) runs only after a reboot as well.
 #
+# The reboot flag (/run/reboot-required, with the packages that asked for it in
+# /run/reboot-required.pkgs) is what update tools and monitoring read, unattended-upgrades and
+# PatchMon among them. Maintainer scripts set it, and only a reboot clears it (/run is a tmpfs).
+# It is shown with a verdict on each package it names: a kernel package (one that ships
+# /boot/vmlinuz-<release>) is right when the check above found that a reboot starts another
+# kernel or a new build, wrong when the boot loader starts the running kernel again; dbus is right
+# when a running dbus-daemon uses a replaced file, else wrong; and a kernel that only a reboot
+# starts makes the flag right, whatever it names. Proxmox VE's kernel hook
+# (zzz-proxmox-reboot-required) sets the flag for every kernel installed whose release is not the
+# running one, also an older one, and dbus sets it on every upgrade while a dbus-daemon runs. Any
+# other package is not judged. --clear-reboot-flag removes the flag, only when it is wrong for
+# every package it names, no dpkg runs and it did not change during the check.
+#
 # Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file changed in place
 # instead of replaced, and what systemd-boot starts outside proxmox-boot-tool.
 #
 # Runs after every boot, dpkg run and apt update (login-warnings). Run it by hand at any time,
 # as root, also after restarting something; --details lists every process with its files.
 #
-# Usage: restart-check [--quiet] [--details] [--trigger boot|dpkg|apt|manual]
+# Usage: restart-check [--quiet] [--details] [--clear-reboot-flag] [--trigger boot|dpkg|apt|manual]
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 
@@ -57,21 +70,25 @@ BOOT=/boot
 GRUB_CFG=/boot/grub/grub.cfg
 GRUB_ENV=/boot/grub/grubenv
 KERNEL_ETC=/etc/kernel
+# The reboot flag; its package list is the same name with .pkgs.
+REBOOT_FLAG=/run/reboot-required
 
 usage()
 {
-    echo "Usage: restart-check [--quiet] [--details] [--trigger boot|dpkg|apt|manual]" >&2
+    echo "Usage: restart-check [--quiet] [--details] [--clear-reboot-flag] [--trigger boot|dpkg|apt|manual]" >&2
     exit 2
 }
 
 quiet=0
 details=0
+clear=0
 trigger=manual
 while [ $# -gt 0 ]
 do
     case $1 in
         --quiet) quiet=1 ;;
         --details) details=1 ;;
+        --clear-reboot-flag) clear=1 ;;
         --trigger) shift; trigger=${1:-} ;;
         *) usage ;;
     esac
@@ -225,6 +242,9 @@ others=""
 count_others=0
 in_containers=0
 affected=0
+# A dbus-daemon of this system (system or session bus) among them: what dbus's request for a
+# reboot is about.
+dbus_replaced=0
 host_files=""
 detail_lines=""
 for pid in $(printf '%s\n' "$hits" | awk -F '\t' 'NF { print $1 }' | sort -un)
@@ -240,6 +260,7 @@ do
         continue
     fi
     affected=$((affected + 1))
+    [ "$comm" = dbus-daemon ] && dbus_replaced=1
     files=$(printf '%s\n' "$hits" | awk -F '\t' -v p="$pid" '$1 == p { print $2 }')
     host_files="$host_files
 $files"
@@ -443,16 +464,18 @@ fi
 
 # A kernel rebuilt under the same name (a Debian kernel update keeps the release): the image of
 # the running release no longer carries the running build's version (uname -v). x86 only, as the
-# header is read.
+# header is read. build_read tells whether the image's build could be compared at all.
 rebuilt=0
+build_read=0
 case $(uname -m) in
     x86_64 | i?86)
         if [ -n "$newest" ] && [ -f "$BOOT/vmlinuz-$running" ]
         then
             build=$(uname -v)
             case $(image_version "$BOOT/vmlinuz-$running") in
-                '' | *"$build"*) ;;
-                *) rebuilt=1 ;;
+                '') ;;
+                *"$build"*) build_read=1 ;;
+                *) build_read=1; rebuilt=1 ;;
             esac
         fi
         ;;
@@ -558,6 +581,129 @@ then
 fi
 count_security=$(printf '%s' "$security_updates" | grep -c .)
 
+# The reboot flag, judged package by package (see the top). flag_state is empty without a flag,
+# else right (a package it names does need the reboot), open (one cannot be judged here) or wrong
+# (none of them needs it); flag_reasons says why, one reason per line.
+flag_state=""
+flag_names=""
+flag_reasons=""
+flag_snapshot=""
+if [ -e "$REBOOT_FLAG" ]
+then
+    # Both files as read now, to tell before clearing that neither changed since.
+    flag_snapshot=$(cat "$REBOOT_FLAG" "$REBOOT_FLAG.pkgs" 2>/dev/null)
+    entries=$(sed 's/[[:space:]]*$//' "$REBOOT_FLAG.pkgs" 2>/dev/null | grep . | LC_ALL=C sort -u)
+    flag_names=$(printf '%s\n' "$entries" | grep -E '^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$')
+    right=""
+    wrong=""
+    open=""
+    if [ -z "$flag_names" ]
+    then
+        open="it names no package"
+    fi
+    if [ "$(printf '%s' "$entries" | grep -c .)" -ne "$(printf '%s' "$flag_names" | grep -c .)" ]
+    then
+        open="$open
+a line in $REBOOT_FLAG.pkgs is no package name"
+    fi
+    # The names are checked above: no blanks, no wildcards.
+    for entry in $flag_names
+    do
+        pkg=${entry%%:*}
+        if [ "$pkg" = dbus ]
+        then
+            if [ "$dbus_replaced" -eq 1 ]
+            then
+                right="$right
+a dbus-daemon uses a replaced file"
+            else
+                wrong="$wrong
+no dbus-daemon uses a replaced file"
+            fi
+            continue
+        fi
+        releases=$(dpkg -L "$entry" 2>/dev/null | sed -n 's|^/boot/vmlinu[xz]-||p')
+        if [ -z "$releases" ]
+        then
+            open="$open
+$pkg is neither a kernel package nor dbus"
+        elif [ "$kernel_reboot" -eq 1 ]
+        then
+            right="$right
+a reboot is due for the kernel"
+        elif [ -z "$next_kernel" ]
+        then
+            open="$open
+which kernel boots next is not known"
+        elif [ "$build_read" -eq 0 ] && printf '%s\n' "$releases" | grep -xF -- "$running" >/dev/null
+        then
+            open="$open
+whether $running was rebuilt is not read on $(uname -m)"
+        else
+            wrong="$wrong
+a reboot starts $next_kernel ($next_from), the kernel that runs now"
+        fi
+    done
+    # A kernel that only a reboot starts makes the flag right, whatever it names: tools that read
+    # it would otherwise miss that reboot.
+    if [ "$kernel_reboot" -eq 1 ]
+    then
+        right="$right
+a reboot is due for the kernel"
+    fi
+    if [ -n "$right" ]
+    then
+        flag_state=right
+        flag_reasons=$right
+    elif [ -n "$open" ]
+    then
+        flag_state=open
+        flag_reasons=$open
+    else
+        flag_state=wrong
+        flag_reasons=$wrong
+    fi
+    flag_reasons=$(printf '%s\n' "$flag_reasons" | grep . | LC_ALL=C sort -u)
+fi
+
+# The lines of $1 in one line, separated by $2.
+joined()
+{
+    printf '%s\n' "$1" | grep . | awk -v sep="$2" 'NR > 1 { printf "%s", sep } { printf "%s", $0 } END { print "" }'
+}
+
+# --clear-reboot-flag removes the flag only when it is wrong for every package it names, while no
+# dpkg runs (a kernel's hooks may be halfway, the boot loader not yet updated), and when neither
+# file changed since it was read above. The section written below shows the state without it.
+clear_note=""
+clear_refused=""
+if [ "$clear" -eq 1 ]
+then
+    dpkg_pid=$(grep -lx dpkg "$PROC"/[0-9]*/comm 2>/dev/null | sed -n 's|.*/\([0-9][0-9]*\)/comm$|\1|p' | sed -n 1p)
+    if [ -z "$flag_state" ]
+    then
+        clear_note="restart-check: no reboot flag to clear ($REBOOT_FLAG)"
+    elif [ "$flag_state" = right ]
+    then
+        clear_refused="the reboot flag is right: $(joined "$flag_reasons" '; ')"
+    elif [ "$flag_state" = open ]
+    then
+        clear_refused="the reboot flag is not judged: $(joined "$flag_reasons" '; ')"
+    elif [ -n "$dpkg_pid" ]
+    then
+        clear_refused="dpkg runs (PID $dpkg_pid); run it again when dpkg has finished"
+    elif [ "$(cat "$REBOOT_FLAG" "$REBOOT_FLAG.pkgs" 2>/dev/null)" != "$flag_snapshot" ]
+    then
+        clear_refused="the reboot flag changed during the check; run it again"
+    elif rm -f -- "$REBOOT_FLAG" "$REBOOT_FLAG.pkgs"
+    then
+        clear_note="restart-check: cleared $REBOOT_FLAG (set for $(joined "$flag_names" ' ')): $(joined "$flag_reasons" '; ')"
+        flag_state=""
+    else
+        clear_refused="could not remove $REBOOT_FLAG"
+    fi
+fi
+
 # "<n> <word>", with an s for more than one.
 counted()
 {
@@ -576,6 +722,31 @@ add()
 "
 }
 
+# The reboot flag with the packages it names, the verdict and, when it is wrong, the command.
+flag_lines()
+{
+    if [ -z "$flag_state" ]
+    then
+        return 0
+    fi
+    if [ -n "$flag_names" ]
+    then
+        add "$(printf '%s\n' "reboot flag ($REBOOT_FLAG) set for: $(joined "$flag_names" ' ')" | wrap '  ')"
+    else
+        add "  reboot flag ($REBOOT_FLAG) set"
+    fi
+    case $flag_state in
+        right) verdict=right ;;
+        wrong) verdict=wrong ;;
+        *) verdict="not judged" ;;
+    esac
+    add "$(printf '%s\n' "$verdict: $(joined "$flag_reasons" '; ')" | wrap '  ')"
+    if [ "$flag_state" = wrong ]
+    then
+        add "  clear it: restart-check --clear-reboot-flag"
+    fi
+}
+
 if [ "$count_security" -gt 0 ]
 then
     colour=$red
@@ -592,11 +763,18 @@ then
         colour=$orange
         add "$kernel_lines"
     fi
+    # A reboot flag is what other tools report: shown, and orange until it is gone.
+    if [ -n "$flag_state" ]
+    then
+        colour=$orange
+        flag_lines
+    fi
     add "  no program of $read_count processes uses a replaced file"
 elif [ "$affected" -eq 0 ]
 then
     title="Restart needed: kernel"
     add "$kernel_lines"
+    flag_lines
     if [ "$count_security" -gt 0 ]
     then
         add "  a security update that the running kernel does not have yet:"
@@ -616,6 +794,7 @@ else
     then
         add "$kernel_lines"
     fi
+    flag_lines
     # When the kernel, systemd itself or a service that should not be restarted on the fly is
     # among them, a reboot is the way that covers everything.
     if [ "$kernel_reboot" -eq 1 ] || [ "$systemd" -eq 1 ] || [ "$count_careful" -gt 0 ]
@@ -677,4 +856,13 @@ show
 if [ "$details" -eq 1 ] && [ -n "$detail_lines" ]
 then
     printf '\nProcesses and the replaced files they use:\n%s' "$detail_lines"
+fi
+if [ -n "$clear_note" ]
+then
+    printf '%s\n' "$clear_note" | wrap ''
+fi
+if [ -n "$clear_refused" ]
+then
+    printf '%s\n' "restart-check: not cleared: $clear_refused" | wrap '' >&2
+    exit 1
 fi
