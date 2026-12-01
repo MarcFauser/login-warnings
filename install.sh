@@ -9,6 +9,7 @@
 #   /usr/local/sbin/pg-collation-fix             rebuilds indexes, refreshes the collation version
 #   /usr/local/sbin/restart-check                writes /run/login-warnings/restart
 #   /usr/local/sbin/zvol-links-check             writes /run/login-warnings/zvol-links; --repair at boot
+#   /usr/local/sbin/nvm-node-check               writes /run/login-warnings/nvm-node
 #   /etc/systemd/system/login-warnings.service   runs the checks after every boot
 #   /etc/systemd/system/login-warnings-zvol-repair.service
 #                                                repairs missing zvol links at boot (where ZFS is installed)
@@ -17,11 +18,12 @@
 #   /etc/profile.d/login-warnings.sh             shows the results in every interactive login shell
 #   /etc/login-warnings.d/<check>                one file per enabled check (<check>.off: switched off)
 #   /var/lib/login-warnings                      when the last apt update started and reached a repository, whether one is unfinished
+#   /var/cache/login-warnings                    Node.js's release list and schedule (nvm-node, created by the check)
 #
 # Registers apt-updates and restart, ssh-password if an SSH server (sshd) is installed,
 # pg-collation if PostgreSQL is installed locally (Debian/PGDG packages, or the PostgreSQL
-# bundled with the GitLab Linux package) or runs in a Docker container, and zvol-links where
-# ZFS has volumes. A check that was
+# bundled with the GitLab Linux package) or runs in a Docker container, zvol-links where
+# ZFS has volumes, and nvm-node where nvm has installed a Node.js. A check that was
 # switched off (login-warnings disable) stays off. Run as root from the unpacked release
 # archive (/usr/local/src/login-warnings) or a checkout of this repository. Safe to run again;
 # existing files are overwritten, which is also how updates are applied (login-warnings update
@@ -37,7 +39,7 @@ then
 fi
 
 for file in login-warnings apt-updates-check ssh-password-check pg-collation-check pg-collation-fix \
-    restart-check zvol-links-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
+    restart-check zvol-links-check nvm-node-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
 do
     if [ ! -f "$src/$file" ]
     then
@@ -91,6 +93,7 @@ install -m 0755 -o root -g root "$src/pg-collation-check" /usr/local/sbin/pg-col
 install -m 0755 -o root -g root "$src/pg-collation-fix" /usr/local/sbin/pg-collation-fix
 install -m 0755 -o root -g root "$src/restart-check" /usr/local/sbin/restart-check
 install -m 0755 -o root -g root "$src/zvol-links-check" /usr/local/sbin/zvol-links-check
+install -m 0755 -o root -g root "$src/nvm-node-check" /usr/local/sbin/nvm-node-check
 install -m 0644 -o root -g root "$src/login-warnings.service" /etc/systemd/system/login-warnings.service
 install -m 0644 -o root -g root "$src/login-warnings-zvol-repair.service" /etc/systemd/system/login-warnings-zvol-repair.service
 install -m 0644 -o root -g root "$src/dpkg-login-warnings.cfg" /etc/dpkg/dpkg.cfg.d/login-warnings
@@ -180,6 +183,14 @@ then
 else
     echo "  zvol-links: not registered, no ZFS volumes (zfs list -t volume)"
 fi
+# The nvm directories with a Node.js (<home>/.nvm of every account, those of running nodes).
+nvm_dirs=$(/usr/local/sbin/nvm-node-check --dirs 2>/dev/null || true)
+if [ -n "$nvm_dirs" ]
+then
+    register nvm-node
+else
+    echo "  nvm-node: not registered, no Node.js installed with nvm (<home>/.nvm/versions/node)"
+fi
 
 systemctl daemon-reload
 systemctl enable --quiet login-warnings.service
@@ -200,6 +211,7 @@ echo "  /usr/local/sbin/pg-collation-check"
 echo "  /usr/local/sbin/pg-collation-fix"
 echo "  /usr/local/sbin/restart-check"
 echo "  /usr/local/sbin/zvol-links-check"
+echo "  /usr/local/sbin/nvm-node-check"
 echo "  /etc/systemd/system/login-warnings.service (enabled)"
 if [ "$zfs" -eq 1 ]
 then
@@ -234,6 +246,12 @@ if [ -n "$containers" ]
 then
     echo "PostgreSQL in Docker containers (only 15+ can be checked):"
     printf '%s\n' "$containers" | sed 's/^/  /'
+    echo
+fi
+if [ -n "$nvm_dirs" ]
+then
+    echo "nvm directories with a Node.js:"
+    printf '%s\n' "$nvm_dirs" | sed 's/^/  /'
     echo
 fi
 

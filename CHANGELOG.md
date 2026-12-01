@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.0] - 2026-12-01
+
+### Added
+
+- A new check, `nvm-node` (`nvm-node-check`): Node.js installed with nvm, which apt does not
+  see. Per line (major version) of every nvm directory (`<home>/.nvm` of each account, and the
+  directory of every running node of nvm), the newest installed version against the newest
+  release in nodejs.org's `index.tab`, the security releases it lacks, and the end of life from
+  the Node.js release schedule; red for a missing security release or a line past its end of life
+  with a program on it. It names the programs that run on each version (their systemd service),
+  also on a version `nvm uninstall` removed meanwhile, gives
+  `nvm install --reinstall-packages-from=<installed> <line>` and `nvm uninstall` for versions
+  left over, as commands that can be copied in one piece. Both lists are kept in
+  `/var/cache/login-warnings` and downloaded after an apt update when older than three hours, by
+  hand when older than ten minutes, at boot or after dpkg only when missing.
+- `install.sh` switches the check on where nvm has installed a Node.js.
+
 ## [7.3.0] - 2026-11-30
 
 ### Added

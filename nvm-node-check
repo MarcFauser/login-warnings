@@ -1,0 +1,636 @@
+#!/bin/sh
+# nvm-node-check
+#
+# Reports Node.js versions installed with nvm that lack a newer release of their line, above all
+# a security release, or whose line has reached its end of life, and the programs that run on
+# them. Writes the result to /run/login-warnings/nvm-node; login-warnings shows that file in
+# every interactive login shell, as one section of its display. The file always says when the
+# check ran: green "up to date", orange "update" (a newer release, a version left over, a
+# release list that could not be refreshed), red "SECURITY UPDATE" or "END OF LIFE", or an orange
+# "CHECK FAILED" followed by the last successful result (kept in /run/login-warnings/.nvm-node.last).
+#
+# nvm installs Node.js into <nvm dir>/versions/node/v<version>, outside dpkg: apt never offers a
+# newer one, so apt-updates cannot see it, and a newer version goes into a directory of its own,
+# so restart sees no replaced file while programs still run on the old one.
+#
+# The nvm directories: <home>/.nvm of every account (getent passwd), and <dir> of every running
+# node whose executable is <dir>/versions/node/v<version>/bin/node, also of one that nvm has
+# removed meanwhile ("(deleted)"). A process with another root directory than PID 1 runs in a
+# container, whose own login-warnings sees it; here it is only counted.
+#
+# The releases: nodejs.org's index.tab, the list nvm itself reads (version, date, ..., lts,
+# security), and the schedule of the Node.js Release working group (schedule.json, when each line
+# reaches its end of life). Both are downloaded into /var/cache/login-warnings after an apt update
+# when the copy is older than three hours, by hand when it is older than ten minutes, and at boot
+# or after dpkg only when there is no usable copy. A failed download keeps the old copy; a copy
+# older than two days turns the section orange. Without a release list the check fails; without
+# the schedule it says that the end of life is not known.
+#
+# Per line (major version) of an nvm directory: the newest installed version is compared with
+# the newest release of the line, and the security releases after it are named; the section gives
+# the nvm command that installs the newest release with the global packages (pm2 and the like) of
+# the installed one. An older installed version of the line is left over: removable when nothing
+# runs on it, else the programs on it still need to move. A line past its end of life is red
+# when something runs on it, orange otherwise.
+#
+# Runs after every boot, dpkg run and apt update (login-warnings). Run it by hand at any time, as
+# root, also after moving a program to another Node.js.
+#
+# Usage: nvm-node-check [--quiet] [--trigger boot|dpkg|apt|manual]
+#        nvm-node-check --dirs     the nvm directories with a Node.js, one per line (install.sh)
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+
+DIR=/run/login-warnings
+FILE=$DIR/nvm-node
+# Hidden from the login display: the last successful result.
+LAST=$DIR/.nvm-node.last
+# The downloaded release lists; they can be downloaded again at any time.
+CACHE=/var/cache/login-warnings
+INDEX=$CACHE/node-index.tab
+SCHEDULE=$CACHE/node-schedule.json
+INDEX_URL=https://nodejs.org/dist/index.tab
+SCHEDULE_URL=https://raw.githubusercontent.com/nodejs/Release/main/schedule.json
+# Read for the running programs; redirected by the tests.
+PROC=/proc
+# Seconds: refresh after an apt update when the copy is older than REFRESH_AGE, by hand when it is
+# older than MANUAL_AGE; a copy older than STALE_AGE turns the section orange.
+REFRESH_AGE=10800
+MANUAL_AGE=600
+STALE_AGE=172800
+
+usage()
+{
+    echo "Usage: nvm-node-check [--quiet] [--trigger boot|dpkg|apt|manual]" >&2
+    echo "       nvm-node-check --dirs" >&2
+    exit 2
+}
+
+quiet=0
+trigger=manual
+mode=check
+while [ $# -gt 0 ]
+do
+    case $1 in
+        --quiet) quiet=1 ;;
+        --trigger) shift; trigger=${1:-} ;;
+        --dirs) mode=dirs ;;
+        *) usage ;;
+    esac
+    shift
+done
+
+case $trigger in
+    boot) checked_by="at boot" ;;
+    dpkg) checked_by="after a package change" ;;
+    apt) checked_by="after apt update" ;;
+    manual) checked_by="by hand" ;;
+    *) usage ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]
+then
+    echo "Please run as root." >&2
+    exit 1
+fi
+
+# "P<tab><pid><tab><nvm dir><tab><version><tab><deleted 0|1><tab><what>" for every process of this
+# system whose executable is a node of nvm, what being its systemd service or "<comm> (pid <n>)";
+# "C<tab><pid>" for one in a container. find reads the links of /proc/<pid>/exe without one
+# process per pid.
+node_processes()
+{
+    ref_root=$(stat -L -c '%d:%i' "$PROC/1/root" 2>/dev/null)
+    find "$PROC" -mindepth 2 -maxdepth 2 -name exe -lname '*/versions/node/v*/bin/node*' -printf '%h\t%l\n' 2>/dev/null \
+        | while IFS="	" read -r p target
+    do
+        deleted=0
+        case $target in
+            *' (deleted)') target=${target% (deleted)}; deleted=1 ;;
+        esac
+        case $target in
+            */versions/node/v*/bin/node) ;;
+            *) continue ;;
+        esac
+        rest=${target%/bin/node}
+        version=${rest##*/versions/node/}
+        nvm_dir=${rest%/versions/node/*}
+        case $version in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) continue ;;
+        esac
+        case $version in
+            *[!v0-9.]*) continue ;;
+        esac
+        pid=${p##*/}
+        root=$(stat -L -c '%d:%i' "$p/root" 2>/dev/null)
+        if [ -n "$root" ] && [ "$root" != "$ref_root" ]
+        then
+            printf 'C\t%s\n' "$pid"
+            continue
+        fi
+        cgroup=$(sed -n 's/^0:://p' "$p/cgroup" 2>/dev/null | sed -n 1p)
+        what=$(printf '%s\n' "$cgroup" | sed -n 's|^/system\.slice/\([^/]*\.slice/\)*\([^/]*\.service\).*|\2|p')
+        if [ -z "$what" ]
+        then
+            what="$(cat "$p/comm" 2>/dev/null) (pid $pid)"
+        fi
+        printf 'P\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$nvm_dir" "$version" "$deleted" "$what"
+    done
+}
+
+# The installed versions of an nvm directory, oldest first.
+installed_versions()
+{
+    for n in "$1"/versions/node/v*/bin/node
+    do
+        [ -x "$n" ] || continue
+        v=${n%/bin/node}
+        v=${v##*/}
+        case $v in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) continue ;;
+        esac
+        case $v in
+            *[!v0-9.]*) continue ;;
+        esac
+        printf '%s\n' "$v"
+    done | sort -V
+}
+
+# The nvm directories with an installed Node.js or a running one, one per line: <home>/.nvm of
+# every account, and the directories of the running nodes ($1, the output of node_processes).
+nvm_dirs()
+{
+    {
+        getent passwd | awk -F: '$6 != "" { print $6 "/.nvm" }' | while IFS= read -r d
+        do
+            [ -n "$(installed_versions "$d")" ] && printf '%s\n' "$d"
+        done
+        printf '%s\n' "$1" | awk -F '\t' '$1 == "P" { print $3 }'
+    } | grep . | LC_ALL=C sort -u
+}
+
+if [ "$mode" = dirs ]
+then
+    nvm_dirs "$(node_processes)"
+    exit 0
+fi
+
+mkdir -p -m 0755 "$DIR"
+checked_at=$(date '+%Y-%m-%d %H:%M:%S %:z')
+
+# Red (index 196 of the 256-color palette) for a missing security release or a line past its
+# end of life that is in use, orange (index 208) for something else to do, green for up to date.
+red=$(printf '\033[38;5;196m')
+orange=$(printf '\033[38;5;208m')
+green=$(printf '\033[32m')
+reset=$(printf '\033[0m')
+
+# Writes stdin next to the target and renames it, so a login never shows a half-written file.
+publish()
+{
+    cat > "$1.tmp.$$"
+    chmod 0644 "$1.tmp.$$"
+    mv -f "$1.tmp.$$" "$1"
+}
+
+# Text wrapped at word boundaries and indented by the given prefix, so that every line stays
+# below 80 columns, also in the last successful result that a failed check repeats with four
+# more columns of indentation.
+wrap()
+{
+    fold -s -w $((75 - ${#1})) | sed 's/ *$//' | sed "s/^/$1/"
+}
+
+# The lines on stdin in one line, separated by ", ".
+joined()
+{
+    awk 'NR > 1 { printf ", " } { printf "%s", $0 } END { print "" }'
+}
+
+# The words on stdin as a command ($1 the indentation, $2 the command), split with backslashes
+# so that every line stays below 80 columns and the lines can be copied in one piece.
+command_lines()
+{
+    tr ' ' '\n' | grep . | awk -v ind="$1" -v cmd="$2" '
+        BEGIN { line = ind cmd }
+        { if (length(line) + 1 + length($0) > 73) { print line " \\"; line = ind "  " $0 }
+          else line = line " " $0 }
+        END { print line }'
+}
+
+# "<n> <word>", with an s for more than one.
+counted()
+{
+    if [ "$1" -eq 1 ]
+    then
+        echo "1 $2"
+    else
+        echo "$1 $2s"
+    fi
+}
+
+show()
+{
+    if [ "$quiet" -eq 0 ]
+    then
+        cat "$FILE"
+    fi
+}
+
+footer="  checked $checked_at ($checked_by)
+  check again: nvm-node-check"
+
+# Writes CHECK FAILED with the reason (already indented) and the last successful result.
+fail()
+{
+    if [ -s "$LAST" ]
+    then
+        last="  last successful check:
+$(sed 's/^/    /' "$LAST")"
+    else
+        last="  no successful check since boot"
+    fi
+    printf '%sNode.js (nvm): CHECK FAILED\n%s\n%s\n%s%s\n' \
+        "$orange" "$1" "$footer" "$last" "$reset" | publish "$FILE"
+    echo "nvm-node-check: $(printf '%s\n' "$1" | sed -n 1p | sed 's/^ *//')" >&2
+    show
+    exit 1
+}
+
+# Said instead of "up to date" over nothing.
+nothing_checked()
+{
+    printf '%sNode.js (nvm): NOTHING CHECKED\n%s\n  switch the check off: login-warnings disable nvm-node\n%s%s\n' \
+        "$orange" "$1" "$footer" "$reset" | publish "$FILE"
+    publish "$LAST" < "$FILE"
+    show
+    exit 0
+}
+
+# A usable release list: the header names the columns read below, and releases follow.
+valid_index()
+{
+    [ -s "$1" ] || return 1
+    awk -F '\t' '
+        NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+        $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { n++ }
+        END { exit !(col["version"] == 1 && col["date"] && col["lts"] && col["security"] && n >= 100) }' "$1"
+}
+
+# "<line><tab><end>" for every line of the schedule, pretty-printed or not: each "vN": { ... }
+# object holds no other braces.
+schedule_ends()
+{
+    awk 'BEGIN { RS = "}" }
+        {
+            if (!match($0, /"v[0-9][0-9.]*"[ \t\r\n]*:[ \t\r\n]*[{]/)) next
+            key = substr($0, RSTART + 1)
+            sub(/".*/, "", key)
+            if (!match($0, /"end"[ \t\r\n]*:[ \t\r\n]*"[0-9][0-9-]*"/)) next
+            end = substr($0, RSTART, RLENGTH)
+            sub(/^"end"[ \t\r\n]*:[ \t\r\n]*"/, "", end)
+            sub(/"$/, "", end)
+            print key "\t" end
+        }' "$1"
+}
+
+# A usable schedule: the end of at least five lines.
+valid_schedule()
+{
+    [ -s "$1" ] || return 1
+    [ "$(schedule_ends "$1" | grep -c .)" -ge 5 ]
+}
+
+# Downloads $1 to stdout's file $2; prints the downloader's message on failure.
+download()
+{
+    if command -v curl >/dev/null 2>&1
+    then
+        curl -fsS --max-time 30 -o "$2" "$1" 2>&1
+    elif command -v wget >/dev/null 2>&1
+    then
+        wget -q -T 30 -t 1 -O "$2" "$1" 2>&1
+    else
+        echo "neither curl nor wget is installed"
+        return 1
+    fi
+}
+
+# Seconds since $1 was written, or nothing.
+age_of()
+{
+    m=$(stat -c %Y "$1" 2>/dev/null) || return 0
+    echo $(($(date '+%s') - m))
+}
+
+# Refreshes the copy $2 of $1, validated with $3, when it is unusable or older than $4 seconds
+# ("" = only when unusable). A failed or unusable download keeps the old copy, and the reason is
+# printed. The new copy is flushed and renamed into place, never written over the old one.
+refresh()
+{
+    if "$3" "$2"
+    then
+        a=$(age_of "$2")
+        if [ -z "$4" ] || { [ -n "$a" ] && [ "$a" -lt "$4" ]; }
+        then
+            return 0
+        fi
+    fi
+    mkdir -p -m 0755 "$CACHE"
+    rm -f "$2.tmp"
+    if ! message=$(download "$1" "$2.tmp")
+    then
+        rm -f "$2.tmp"
+        printf '%s\n' "${message:-download failed}" | sed -n 1p
+        return 1
+    fi
+    if ! "$3" "$2.tmp"
+    then
+        rm -f "$2.tmp"
+        echo "the download is not a usable list"
+        return 1
+    fi
+    chmod 0644 "$2.tmp" && sync -- "$2.tmp" && mv -f -- "$2.tmp" "$2"
+}
+
+case $trigger in
+    apt) max_age=$REFRESH_AGE ;;
+    manual) max_age=$MANUAL_AGE ;;
+    *) max_age="" ;;
+esac
+
+processes=$(node_processes)
+in_containers=$(printf '%s\n' "$processes" | awk -F '\t' '$1 == "C"' | grep -c .)
+dirs=$(nvm_dirs "$processes")
+if [ -z "$dirs" ]
+then
+    if [ "$in_containers" -gt 0 ]
+    then
+        nothing_checked "$(printf '%s\n' "no nvm directory with a Node.js here; in containers $(counted "$in_containers" process) of nvm, which their own login-warnings sees" | wrap '  ')"
+    fi
+    nothing_checked "$(printf '%s\n' "no nvm directory with a Node.js (no <home>/.nvm/versions/node/v*, no node of nvm running)" | wrap '  ')"
+fi
+
+index_error=$(refresh "$INDEX_URL" "$INDEX" valid_index "$max_age")
+if ! valid_index "$INDEX"
+then
+    fail "$(printf '%s\n' "no release list: $INDEX_URL could not be downloaded (${index_error:-no reason given})" | wrap '  ')"
+fi
+schedule_error=$(refresh "$SCHEDULE_URL" "$SCHEDULE" valid_schedule "$max_age")
+ends=""
+if valid_schedule "$SCHEDULE"
+then
+    ends=$(schedule_ends "$SCHEDULE")
+fi
+today=$(date '+%Y%m%d')
+
+# "<newest><tab><its date><tab><its lts name or -><tab><security releases after $2>" for line $1,
+# the security releases as "v<version> (<date>)", oldest first, joined by ", "; nothing when the
+# list has no release of the line. Pre-releases (a "-" in the version) are left out.
+line_info()
+{
+    awk -F '\t' -v major="$1" -v have="$2" '
+        function cmp(a, b,    x, y, i) {
+            sub(/^v/, "", a); sub(/^v/, "", b)
+            split(a, x, "."); split(b, y, ".")
+            for (i = 1; i <= 3; i++)
+                if (x[i] + 0 != y[i] + 0) return (x[i] + 0 < y[i] + 0) ? -1 : 1
+            return 0
+        }
+        NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+        $1 !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ { next }
+        {
+            split(substr($1, 2), p, ".")
+            if (p[1] != major) next
+            if (newest == "" || cmp($1, newest) > 0) { newest = $1; date = $(col["date"]); lts = $(col["lts"]) }
+            if ($(col["security"]) == "true" && cmp($1, have) > 0) { n++; sec[n] = $1 " (" $(col["date"]) ")"; ver[n] = $1 }
+        }
+        END {
+            if (newest == "") exit
+            # Sorted oldest first; the list is newest first, but no order is relied on.
+            for (i = 1; i <= n; i++)
+                for (j = i + 1; j <= n; j++)
+                    if (cmp(ver[j], ver[i]) < 0) { t = ver[i]; ver[i] = ver[j]; ver[j] = t; t = sec[i]; sec[i] = sec[j]; sec[j] = t }
+            s = ""
+            for (i = 1; i <= n; i++) s = s (i > 1 ? ", " : "") sec[i]
+            print newest "\t" date "\t" lts "\t" s
+        }' "$INDEX"
+}
+
+# Is version $1 lower than version $2?
+lower()
+{
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | sed -n 1p)" = "$1" ]
+}
+
+# The newest LTS line of the list, for a line past its end of life: "<major> (LTS <name>)".
+newest_lts=$(awk -F '\t' '
+    NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $(col["lts"]) != "-" && $(col["lts"]) != "" {
+        split(substr($1, 2), p, ".")
+        if (p[1] + 0 > best + 0) { best = p[1]; name = $(col["lts"]) }
+    }
+    END { if (best != "") print best "\t" name }' "$INDEX")
+
+lines=""
+add()
+{
+    lines="$lines$1
+"
+}
+
+security=0
+update=0
+eol_in_use=0
+other=0
+for nvm_dir in $(printf '%s\n' "$dirs" | tr ' ' '\001')
+do
+    nvm_dir=$(printf '%s\n' "$nvm_dir" | tr '\001' ' ')
+    owner=$(stat -c %U "$nvm_dir" 2>/dev/null)
+    as=""
+    if [ -n "$owner" ] && [ "$owner" != root ]
+    then
+        as=" (as $owner)"
+    fi
+    nvm_sh=". $nvm_dir/nvm.sh &&"
+    installed=$(installed_versions "$nvm_dir")
+    # "<version><tab><deleted><tab><what>" of the processes on this directory's nodes.
+    running=$(printf '%s\n' "$processes" | awk -F '\t' -v d="$nvm_dir" '$1 == "P" && $3 == d { print $4 "\t" $5 "\t" $6 }')
+    majors=$( { printf '%s\n' "$installed"; printf '%s\n' "$running" | cut -f1; } | grep . \
+        | sed 's/^v\([0-9]*\)\..*/\1/' | sort -un)
+    for major in $majors
+    do
+        in_line=$(printf '%s\n' "$installed" | grep -E "^v$major\." )
+        newest_installed=$(printf '%s\n' "$in_line" | sed -n '$p')
+        info=$(line_info "$major" "${newest_installed:-v$major.0.0}")
+        release=$(printf '%s\n' "$info" | cut -f1)
+        released=$(printf '%s\n' "$info" | cut -f2)
+        lts=$(printf '%s\n' "$info" | cut -f3)
+        since=$(printf '%s\n' "$info" | cut -f4)
+        end=$(printf '%s\n' "$ends" | awk -F '\t' -v k="v$major" '$1 == k { print $2 }')
+        eol=0
+        if [ -n "$end" ] && [ "$today" -ge "$(printf '%s' "$end" | tr -d -)" ]
+        then
+            eol=1
+        fi
+        line_running=$(printf '%s\n' "$running" | awk -F '\t' -v m="v$major." 'index($1, m) == 1')
+
+        # The line's heading: its LTS name and how long it is supported.
+        about=""
+        if [ -n "$lts" ] && [ "$lts" != "-" ]
+        then
+            about="LTS $lts, "
+        fi
+        if [ -z "$end" ]
+        then
+            about="${about}end of life not known"
+        elif [ "$eol" -eq 1 ]
+        then
+            about="${about}end of life since $end"
+        else
+            about="${about}supported until $end"
+        fi
+        add "$(printf '%s\n' "$nvm_dir: Node.js $major ($about)" | wrap '  ')"
+
+        if [ "$eol" -eq 1 ]
+        then
+            if [ -n "$line_running" ]
+            then
+                eol_in_use=1
+            else
+                other=1
+            fi
+            target=$(printf '%s\n' "$newest_lts" | cut -f1)
+            if [ -n "$target" ]
+            then
+                add "$(printf '%s\n' "no more releases, also no security fixes; move to a supported line, e.g. Node.js $target$as:" | wrap '    ')"
+                add "$(printf '%s\n' "nvm install ${newest_installed:+--reinstall-packages-from=$newest_installed }$target" | command_lines '      ' "$nvm_sh")"
+            else
+                add "    no more releases, also no security fixes; move to a supported line"
+            fi
+        fi
+
+        if [ -n "$newest_installed" ]
+        then
+            if [ -z "$release" ]
+            then
+                other=1
+                add "    $newest_installed installed; the release list has no Node.js $major"
+            elif lower "$newest_installed" "$release"
+            then
+                add "$(printf '%s\n' "$newest_installed installed, $release is the newest (released $released)" | wrap '    ')"
+                if [ -n "$since" ]
+                then
+                    security=1
+                    add "$(printf '%s\n' "security releases since $newest_installed: $since" | wrap '    ')"
+                else
+                    update=1
+                fi
+                if [ "$eol" -eq 0 ]
+                then
+                    add "    install it$as:"
+                    add "$(printf '%s\n' "nvm install --reinstall-packages-from=$newest_installed $major" | command_lines '      ' "$nvm_sh")"
+                fi
+            else
+                add "    $newest_installed installed, the newest"
+            fi
+            # A process whose binary was replaced (the version installed again) runs the old one.
+            users=$(printf '%s\n' "$line_running" | awk -F '\t' -v v="$newest_installed" \
+                '$1 == v { print $3 ($2 == 1 ? " (its binary was replaced: restart it)" : "") }' | LC_ALL=C sort -u)
+            if [ -n "$users" ]
+            then
+                add "$(printf '%s\n' "$newest_installed in use by: $(printf '%s\n' "$users" | joined)" | wrap '    ')"
+            fi
+        fi
+
+        # Older versions of the line, installed or removed while still running.
+        for v in $( { printf '%s\n' "$in_line"; printf '%s\n' "$line_running" | cut -f1; } | grep . | sort -uV)
+        do
+            [ "$v" = "$newest_installed" ] && continue
+            users=$(printf '%s\n' "$line_running" | awk -F '\t' -v v="$v" '$1 == v { print $3 }' | LC_ALL=C sort -u)
+            if printf '%s\n' "$in_line" | grep -xF -- "$v" >/dev/null
+            then
+                state="installed"
+            else
+                state="no longer installed"
+            fi
+            if [ -z "$users" ]
+            then
+                other=1
+                add "    $v installed, not in use; remove it$as:"
+                add "$(printf '%s\n' "nvm uninstall $v" | command_lines '      ' "$nvm_sh")"
+                continue
+            fi
+            older_since=$(line_info "$major" "$v" | cut -f4)
+            if [ -n "$older_since" ]
+            then
+                security=1
+            else
+                update=1
+            fi
+            add "$(printf '%s\n' "$v ($state) still in use by: $(printf '%s\n' "$users" | joined)${newest_installed:+; move them to $newest_installed}" | wrap '    ')"
+            if [ -n "$older_since" ]
+            then
+                add "$(printf '%s\n' "security releases since $v: $older_since" | wrap '    ')"
+            fi
+        done
+    done
+done
+
+if [ "$eol_in_use" -eq 1 ]
+then
+    colour=$red
+    title="Node.js (nvm): END OF LIFE"
+elif [ "$security" -eq 1 ]
+then
+    colour=$red
+    title="Node.js (nvm): SECURITY UPDATE"
+elif [ "$update" -eq 1 ]
+then
+    colour=$orange
+    title="Node.js (nvm): update"
+else
+    colour=$green
+    title="Node.js (nvm): up to date"
+    if [ "$other" -eq 1 ]
+    then
+        colour=$orange
+    fi
+fi
+
+# Where the releases come from and how old the list is.
+index_age=$(age_of "$INDEX")
+add "  release list from $(date -d "@$(stat -c %Y "$INDEX")" '+%Y-%m-%d %H:%M:%S %:z') (nodejs.org)"
+if [ -n "$index_age" ] && [ "$index_age" -ge "$STALE_AGE" ]
+then
+    if [ "$colour" = "$green" ]
+    then
+        colour=$orange
+    fi
+    add "$(printf '%s\n' "older than two days; it is refreshed after apt update and by hand" | wrap '    ')"
+fi
+if [ -n "$index_error" ]
+then
+    add "$(printf '%s\n' "could not refresh it: $index_error" | wrap '    ')"
+fi
+if [ -z "$ends" ]
+then
+    if [ "$colour" = "$green" ]
+    then
+        colour=$orange
+    fi
+    add "$(printf '%s\n' "no release schedule (${schedule_error:-not downloaded yet}), so the end of life is not known" | wrap '  ')"
+elif [ -n "$schedule_error" ]
+then
+    add "$(printf '%s\n' "could not refresh the release schedule: $schedule_error" | wrap '  ')"
+fi
+if [ "$in_containers" -gt 0 ]
+then
+    add "$(printf '%s\n' "not counted: $(counted "$in_containers" process) in containers, which their own login-warnings sees" | wrap '  ')"
+fi
+
+printf '%s%s\n%s%s%s\n' "$colour" "$title" "$lines" "$footer" "$reset" | publish "$FILE"
+publish "$LAST" < "$FILE"
+show

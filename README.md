@@ -29,7 +29,7 @@ SSH password login: OFF
 
 Every line stays below 80 columns, so nothing wraps in a normal terminal window.
 
-Five checks so far:
+Six checks so far:
 
 | Check | Reports |
 | --- | --- |
@@ -38,6 +38,7 @@ Five checks so far:
 | `ssh-password` | Whether the SSH server accepts password logins, where the setting comes from, and how to allow keys only. |
 | `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; red when one of the files or the kernel came with a security update. |
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
+| `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands. |
 
 ## How it works
 
@@ -56,6 +57,8 @@ Five checks so far:
 | `/usr/local/sbin/pg-collation-fix` | Runs `REINDEX DATABASE` on every affected database, then `ALTER DATABASE ... REFRESH COLLATION VERSION`. The version is only refreshed if the reindex succeeded. With `--gitlab` it works on GitLab's bundled PostgreSQL. |
 | `/usr/local/sbin/restart-check` | The `restart` check; writes `/run/login-warnings/restart`. With `--clear-reboot-flag` it removes a reboot flag that it finds wrong. |
 | `/usr/local/sbin/zvol-links-check` | The `zvol-links` check; writes `/run/login-warnings/zvol-links`. With `--repair`, the repair the unit above runs at boot. |
+| `/usr/local/sbin/nvm-node-check` | The `nvm-node` check; writes `/run/login-warnings/nvm-node`. |
+| `/var/cache/login-warnings` | Node.js's release list and release schedule, downloaded by `nvm-node-check`; can be deleted at any time. |
 | `/var/lib/login-warnings` | When the last apt update started and when it last reached a repository, and a marker while an apt update has not reached one; the latest release and when it was checked; the last zvol link repair that did something (`zvol-links-repair`); the Docker containers the last `pg-collation` check reached (`pg-collation-containers`), which the check at boot waits for. |
 
 Nothing is ever silent: an empty login would look exactly like an all-clear. Every section
@@ -73,8 +76,9 @@ windows on the same connection.
 
 `install.sh` switches on `apt-updates` and `restart`, `ssh-password` if an SSH server (`sshd`)
 is installed, `pg-collation` if PostgreSQL is installed locally (from the Debian or PGDG packages, or
-bundled with the GitLab Linux package) or runs in a Docker container, and `zvol-links` if ZFS has
-volumes (`zfs list -t volume`).
+bundled with the GitLab Linux package) or runs in a Docker container, `zvol-links` if ZFS has
+volumes (`zfs list -t volume`), and `nvm-node` if nvm has installed a Node.js
+(`<home>/.nvm/versions/node`, or a running node of nvm).
 A check you switch off stays off when you install an update.
 
 ```bash
@@ -87,7 +91,7 @@ login-warnings enable apt-updates
 login stops showing it immediately. If PostgreSQL is installed later, `login-warnings enable
 pg-collation` switches its check on. Likewise `login-warnings enable zvol-links` for ZFS volumes
 created later; if ZFS itself came later, run `bash /usr/local/src/login-warnings/install.sh`
-again, which enables the repair at boot.
+again, which enables the repair at boot. For nvm installed later: `login-warnings enable nvm-node`.
 
 Run every enabled check by hand and see the results, or a single check:
 
@@ -98,6 +102,7 @@ pg-collation-check
 ssh-password-check
 restart-check
 zvol-links-check
+nvm-node-check
 ```
 
 ## apt-updates: package updates
@@ -640,6 +645,63 @@ section never calls it a repair at boot; run `zvol-links-check` afterwards.
 The section shows the state when the check last ran: at boot after the repair, after dpkg and apt
 update, and by hand. After bringing a link back by hand, run `zvol-links-check`.
 
+## nvm-node: Node.js installed with nvm
+
+nvm installs Node.js into `<nvm dir>/versions/node/v<version>`, outside dpkg. apt never offers a
+newer one, so `apt-updates` cannot see it, and a newer version goes into a directory of its own,
+so `restart` sees no replaced file while a program still runs on the old one. The check finds the
+nvm directories in every account's home (`<home>/.nvm`) and through the running programs: a
+process whose executable is `<dir>/versions/node/v<version>/bin/node` names its directory, also
+one outside the homes, and also a version that `nvm uninstall` removed while the program kept
+running.
+
+For each line (major version), the newest installed version is compared with the newest release
+of that line in nodejs.org's `index.tab`, the list nvm itself reads; pre-releases do not count.
+The security releases since the installed version are named (the list's `security` column), and
+the end of life comes from the schedule of the Node.js Release working group (`schedule.json` in
+`nodejs/Release`). An older installed version of the same line is left over: the section gives
+`nvm uninstall` for it when nothing runs on it, and otherwise names what still runs on it.
+
+```text
+Node.js (nvm): SECURITY UPDATE
+  /root/.nvm: Node.js 26 (LTS Lithium, supported until 2029-04-30)
+    v26.8.1 installed, v26.14.0 is the newest (released 2026-11-30)
+    security releases since v26.8.1: v26.12.1 (2026-10-21), v26.13.1
+    (2026-11-10)
+    install it:
+      . /root/.nvm/nvm.sh && nvm install \
+        --reinstall-packages-from=v26.8.1 26
+    v26.8.1 in use by: pm2-root.service
+  release list from 2026-12-01 12:05:00 +01:00 (nodejs.org)
+```
+
+`--reinstall-packages-from` installs the global packages of the old version (pm2 and the like)
+into the new one. Installing does not move a running program: a service that starts pm2 or node
+from the versioned directory keeps the old version until it is started from the new one, and the
+section names it until then, in red while the old version lacks a security release. For a
+directory that belongs to another account, the section says so (`install it (as <account>):`),
+and the command is run as that account.
+
+The two lists are downloaded into `/var/cache/login-warnings` after an apt update when the copy is
+older than three hours, by hand when it is older than ten minutes, and at boot or after dpkg only
+when there is no usable copy. On a host where something runs `apt update` every few minutes
+(PatchMon, for example), that keeps it to eight downloads of each list a day. A failed or unusable
+download keeps the old copy and is named; a copy older than two days turns the section orange.
+Processes in containers are only counted; their own login-warnings sees them.
+
+| State | Section |
+| --- | --- |
+| every installed version is the newest of its line | `Node.js (nvm): up to date`, each line with its LTS name and end of life, and what runs on it (green) |
+| a newer release without a security fix | `Node.js (nvm): update`, the versions and the `nvm install` command (orange) |
+| a security release that the installed or a running version lacks | `Node.js (nvm): SECURITY UPDATE`, the releases with their dates (red) |
+| a line past its end of life with a program on it | `Node.js (nvm): END OF LIFE`, with an `nvm install` command for the newest LTS line (red; orange when nothing runs on it) |
+| a version left over, a line the list does not have, no schedule, a list older than two days | an extra line (orange, also under `up to date`) |
+| no nvm directory with a Node.js | `Node.js (nvm): NOTHING CHECKED` (orange) |
+| no release list, and none could be downloaded | `Node.js (nvm): CHECK FAILED` with the downloader's message, then the last successful result (orange); exit status 1 |
+
+The section shows the state when the check last ran. After `nvm install`, and after moving a
+program to another version, run `nvm-node-check`.
+
 ## Requirements
 
 - Debian or a derivative with systemd, dpkg and apt
@@ -649,6 +711,7 @@ update, and by hand. After bringing a link back by hand, run `zvol-links-check`.
 - for `ssh-password`: the OpenSSH server (`openssh-server`, which brings the `ssh` client the
   check uses)
 - for `zvol-links`: OpenZFS (`zfsutils-linux`, which brings the `zvol_id` the check uses)
+- for `nvm-node`: access to `nodejs.org` and `raw.githubusercontent.com` over HTTPS
 
 ## Installation
 
@@ -718,8 +781,10 @@ rm -f /etc/systemd/system/login-warnings.service /etc/systemd/system/login-warni
       /etc/profile.d/login-warnings.sh /usr/local/sbin/login-warnings \
       /usr/local/sbin/apt-updates-check /usr/local/sbin/ssh-password-check \
       /usr/local/sbin/restart-check /usr/local/sbin/zvol-links-check \
+      /usr/local/sbin/nvm-node-check \
       /usr/local/sbin/pg-collation-check /usr/local/sbin/pg-collation-fix
-rm -rf /etc/login-warnings.d /run/login-warnings /var/lib/login-warnings /usr/local/src/login-warnings
+rm -rf /etc/login-warnings.d /run/login-warnings /var/lib/login-warnings /var/cache/login-warnings \
+       /usr/local/src/login-warnings
 systemctl daemon-reload
 ```
 

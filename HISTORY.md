@@ -966,3 +966,49 @@ rule taken out fail there. On the host, from a temporary copy: the real flag jud
 the flag cleared; the real flag and the real result file were not written by it.
 
 Version 7.3.0, chosen by the user.
+
+## 2026-12-01 - 8.0.0: Node.js from nvm
+
+The user noticed that an Uptime Kuma host ran Node.js 26.8.1 and the login showed no update. The
+host ran Node.js from nvm: two weeks earlier the NodeSource package had gone, because nobody
+knew why it was still there and running; it ran the application, on Node.js 25, past its end of
+life. A Node.js from nvm
+is no package, so `apt-updates` never sees a newer one, and `restart` cannot see the program
+either: `nvm install` puts a new version into a directory of its own and replaces no file. The
+host was ten releases behind, two of them security releases. Two ways were weighed: back to the
+NodeSource package, which would make apt, `restart` and PatchMon see Node.js updates without new
+code, or a check of its own. The user chose the check for now and leaves the package question
+open.
+
+The check is not part of `apt-updates`: that check downloads nothing and runs after every dpkg
+run, and it would have mixed two sources with different failures in one section. The releases
+come from nodejs.org's `index.tab`, the list nvm itself reads, which has a `security` column, and
+the end of life from the Release working group's `schedule.json`; both are kept in
+`/var/cache/login-warnings`, because the host's `apt update` runs every five minutes (PatchMon),
+and the check runs after each. The nvm directories come from the homes and from the running
+processes, read with one `find` over the `/proc/<pid>/exe` links instead of one `readlink` per
+process; that also finds a directory outside the homes and a version removed while a program
+still ran on it. The update command carries `--reinstall-packages-from` (read in nvm.sh 0.40.7
+on the host: the options must come directly after `nvm install`), so that pm2 comes along.
+
+Three flaws were found before the release. A second reading before the first run found the
+schedule key cut one character too far, so that no line would have had an end of life. Writing
+the tests showed that the program names were joined by replacing every space with ", ", which
+split `node (pid 4000)`. The first test output showed the commands wrapped at a word, so that a
+copied first line would have run `nvm install` without a version; they are now split with
+backslashes, as in `restart`, and a test checks that every continued line follows a backslash.
+On the host, the trial copy itself first stopped silently: `ls` of the files that must not exist
+exits with 2, and the remote script ran under `set -e`.
+
+Tested with twenty-nine fake states against frozen copies of both lists from that day: the host
+as measured, up to date, an update without a security fix, a newer version installed while pm2
+still ran on the old one, the old one left over, removed while running, a line past its end of
+life with and without a program, another account's directory and one outside the homes, only a
+container, no nvm, no network with and without a copy, the download intervals after apt update,
+by hand and at boot, an HTML page instead of the list, no schedule, `--dirs`, a line the list
+does not have, a replaced binary, two lines in one directory, and pre-releases. Twenty copies
+with one rule taken out fail there. On the host, from a temporary copy: "Node.js (nvm): SECURITY
+UPDATE" with both security releases and `pm2-root.service`, 314 ms with both downloads, no second
+download after an apt update right after, and nothing written outside the temporary folder.
+
+Version 8.0.0: a new check, like 6.0.0 and 7.0.0.
