@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.0.1] - 2026-12-10
+
+### Fixed
+
+- `restart` showed `Restart needed: kernel` for good in a container that has a kernel package
+  installed: `uname -r` names the host's kernel there, and the check compared it with the
+  container's own kernels in `/boot`, which no reboot of the container ever starts (seen on an
+  LXC guest of Proxmox VE with `linux-image-rt-amd64`, also after a reboot). A container, told by
+  `systemd-detect-virt --container` or else by `container=` in PID 1's environment, now skips
+  the kernel comparison, and its kernels are named in a line of their own as never booted. A
+  reboot flag that names a kernel package is wrong in a container.
+
 ## [8.0.0] - 2026-12-01
 
 ### Added

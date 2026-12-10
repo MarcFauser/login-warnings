@@ -532,7 +532,15 @@ is set to the running one and a reboot would change nothing. On x86 the check al
 version string in the image of the running release (the bzImage header, as `needrestart` does):
 a Debian kernel update keeps the release, so a build that differs from the running one (`uname
 -v`) needs a reboot as well. The kernel's package from a security archive turns the section red,
-like a library. A container has no kernel images; its host checks its own.
+like a library.
+
+A container runs its host's kernel, and `uname -r` names that one, so in a container the kernel is
+not compared; its host checks its own. A container is told by `systemd-detect-virt --container`,
+else by `container=` in PID 1's environment (LXC and systemd-nspawn set it). A kernel package can
+still be installed in a container (an LXC guest of Proxmox VE had `linux-image-rt-amd64`); its
+kernels are then named in a line of their own as never booted, without changing the color, and
+a reboot flag naming such a package is wrong. Before 8.0.1 such a container showed `Restart
+needed: kernel` for good, as no reboot of the container could start that kernel.
 
 Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file that is changed in
 place instead of replaced, and what systemd-boot starts where `proxmox-boot-tool` does not manage
@@ -547,6 +555,7 @@ it. The result is the state when the check last ran: after restarting something 
 | only processes in containers do | `none`, with a line that counts them (green) |
 | a reboot starts another kernel | `Restart needed: kernel`, e.g. `kernel: 7.0.14-30-pve runs, a reboot starts 7.3.6-1-pve` (orange; red when the kernel came with a security update) |
 | the boot loader is set to an older kernel than the newest | `the boot loader starts …, not the newest installed …` with where that comes from (orange, also under `none`) |
+| a container with kernel packages installed | `kernel: this container (lxc) runs the host's kernel …; the kernels installed here are never booted: …` (no change of color) |
 | a reboot flag that is wrong | `reboot flag (/run/reboot-required) set for: …`, `wrong: …` and `clear it: restart-check --clear-reboot-flag` (orange, also under `none`) |
 | a reboot flag that is right | the same with `right: …`, next to what needs the reboot |
 | a reboot flag that cannot be judged | the same with `not judged: …` and no command (orange) |
@@ -573,7 +582,7 @@ measured:
 
 | The flag names | right when | wrong when |
 | --- | --- | --- |
-| a kernel package (one that ships `/boot/vmlinuz-<release>`) | a reboot starts another kernel or a new build | the boot loader starts the running kernel again |
+| a kernel package (one that ships `/boot/vmlinuz-<release>`) | a reboot starts another kernel or a new build | the boot loader starts the running kernel again, or this is a container, which never boots a kernel of its own |
 | `dbus` | a running `dbus-daemon` of this system uses a replaced file | none does |
 
 A kernel that only a reboot starts makes the flag right, whatever it names. Not judged: any other

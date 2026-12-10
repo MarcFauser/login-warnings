@@ -1012,3 +1012,29 @@ UPDATE" with both security releases and `pm2-root.service`, 314 ms with both dow
 download after an apt update right after, and nothing written outside the temporary folder.
 
 Version 8.0.0: a new check, like 6.0.0 and 7.0.0.
+
+## 2026-12-10 - 8.0.1: a container's kernel
+
+The user saw `Restart needed: kernel` on a WireGuard host, also right after rebooting it: "7.3.8-1-pve
+runs, 6.12.121+deb13-rt-amd64 is installed (which one boots next is not known)", with a security
+update the running kernel lacked. The host is an LXC guest of Proxmox VE: `uname -r` gave the host's
+kernel, `systemd-detect-virt` said `lxc`, and `/boot` held two Debian RT kernels from
+`linux-image-rt-amd64`, updated every month by `apt upgrade` though no reboot of the container ever
+starts one. The check had assumed that a container has no kernel images (its comment and the README
+said so), and without GRUB in the container it fell back to "a newer kernel than the running one is
+installed".
+
+Proxmox VE's own reboot hook answers the same question with `systemd-detect-virt --container`, which
+became the test here, with `container=` in PID 1's environment for a system without it; that is the
+variable LXC and systemd-nspawn set. In a container the kernel is not compared, and the kernels found
+there are named as never booted, in a line that does not change the color: they do no harm, but
+someone should know they are there. The reboot flag from 7.3.0 follows: a kernel package in it is
+wrong in a container.
+
+Tested with five fake states on top of the earlier ones: the host as measured (green, the kernels
+named, no security line), the same files on a system that is no container (still `Restart needed:
+kernel`, the old result, so the kernel check is kept where it belongs), a container told only by PID
+1's environment, a container without kernels (no line at all), and a reboot flag for a kernel package
+in a container. Five copies with one rule taken out fail there.
+
+Version 8.0.1: a fix.

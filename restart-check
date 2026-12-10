@@ -34,7 +34,9 @@
 # proxmox-boot-tool keeps the kernels on ESPs, with its pin. A boot loader set to an older
 # kernel than the newest is a warning of its own. On x86 it also reads the version string in
 # the image of the running release, as needrestart does: a kernel rebuilt under the same name
-# (a Debian security update) runs only after a reboot as well.
+# (a Debian security update) runs only after a reboot as well. A container runs its host's
+# kernel, so there the kernel is not compared: a kernel package installed in a container is
+# named as never booted, and its host checks its own kernel.
 #
 # The reboot flag (/run/reboot-required, with the packages that asked for it in
 # /run/reboot-required.pkgs) is what update tools and monitoring read, unattended-upgrades and
@@ -400,8 +402,7 @@ grub_entry_kernel()
         }' "$GRUB_CFG"
 }
 
-# The kernels installed: images in /boot of 1 MB or more, as needrestart counts them. A container
-# has none; its host checks its own kernel.
+# The kernels installed: images in /boot of 1 MB or more, as needrestart counts them.
 running=$(uname -r)
 kernels=$(for f in "$BOOT"/vmlinuz-* "$BOOT"/vmlinux-*
     do
@@ -410,6 +411,26 @@ kernels=$(for f in "$BOOT"/vmlinuz-* "$BOOT"/vmlinux-*
         n=${f##*/}
         printf '%s\n' "${n#vmlinu[xz]-}"
     done | sort -uV)
+# A container (LXC, Docker, systemd-nspawn) runs its host's kernel, which uname -r names; a kernel
+# package installed in it is never booted, so the kernel is not compared here, the host checks
+# its own. Told by systemd-detect-virt, else by PID 1's environment (container=), as LXC and
+# systemd-nspawn set it. Measured on an LXC guest of Proxmox VE (2026-12-10): uname -r gave the
+# host's 7.3.8-1-pve, /boot held two Debian kernels from linux-image-rt-amd64.
+container=$(systemd-detect-virt --container 2>/dev/null)
+if [ -z "$container" ]
+then
+    container=$(tr '\0' '\n' < "$PROC/1/environ" 2>/dev/null | sed -n 's/^container=//p' | sed -n 1p)
+fi
+if [ "$container" = none ]
+then
+    container=""
+fi
+container_kernels=""
+if [ -n "$container" ]
+then
+    container_kernels=$kernels
+    kernels=""
+fi
 newest=$(printf '%s\n' "$kernels" | sed -n '$p')
 
 # What the boot loader starts next, and how it was found; empty when it could not be told.
@@ -627,6 +648,10 @@ no dbus-daemon uses a replaced file"
         then
             open="$open
 $pkg is neither a kernel package nor dbus"
+        elif [ -n "$container" ]
+        then
+            wrong="$wrong
+a container ($container) runs the host's kernel, never one installed here"
         elif [ "$kernel_reboot" -eq 1 ]
         then
             right="$right
@@ -848,6 +873,11 @@ fi
 if [ "$in_containers" -gt 0 ]
 then
     add "$(printf '%s\n' "not counted: $(counted "$in_containers" process) in containers, which their own login-warnings sees" | wrap '  ')"
+fi
+# Said, not counted: no reboot of a container starts one of these.
+if [ -n "$container_kernels" ]
+then
+    add "$(printf '%s\n' "kernel: this container ($container) runs the host's kernel $running; the kernels installed here are never booted: $(joined "$container_kernels" ', ')" | wrap '  ')"
 fi
 
 printf '%s%s\n%s%s%s\n' "$colour" "$title" "$lines" "$footer" "$reset" | publish "$FILE"
