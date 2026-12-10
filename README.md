@@ -536,11 +536,24 @@ like a library.
 
 A container runs its host's kernel, and `uname -r` names that one, so in a container the kernel is
 not compared; its host checks its own. A container is told by `systemd-detect-virt --container`,
-else by `container=` in PID 1's environment (LXC and systemd-nspawn set it). A kernel package can
-still be installed in a container (an LXC guest of Proxmox VE had `linux-image-rt-amd64`); its
-kernels are then named in a line of their own as never booted, without changing the color, and
-a reboot flag naming such a package is wrong. Before 8.0.1 such a container showed `Restart
-needed: kernel` for good, as no reboot of the container could start that kernel.
+else by `container=` in PID 1's environment (LXC and systemd-nspawn set it). A kernel package in a
+container is never booted and only takes space and updates, so it is reported as one to remove,
+in orange, with an `apt purge` command. The command comes from apt's own simulation of purging the
+packages that own the kernel images, so it names everything apt would remove, and what goes along
+without being a kernel package is named in a line of its own. If apt would install another
+kernel instead, the section says so and gives no command. A reboot flag naming a kernel package
+is wrong in a container.
+
+How a kernel gets into a container, seen on an LXC guest of Proxmox VE: Debian's metapackage
+`wireguard` requires `wireguard-modules | wireguard-dkms`, and `linux-image-rt-amd64` provides
+`wireguard-modules`, so `apt install wireguard` brings a kernel along, which `apt upgrade` then
+updates every month. In a container WireGuard uses the host's module, and `wireguard-tools` is
+all it needs. Purging the kernel removes `wireguard` too. Check that `wireguard-tools` is marked as
+installed by hand (`apt-mark showmanual wireguard-tools`): an automatically installed package that
+nothing needs any more is what `apt autoremove` removes.
+And `wireguard-tools` recommends the module: naming it on the purge command line
+(`wireguard-tools+`) made apt install another kernel. Before 8.0.1 such a container showed
+`Restart needed: kernel` for good, as no reboot of the container could start that kernel.
 
 Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file that is changed in
 place instead of replaced, and what systemd-boot starts where `proxmox-boot-tool` does not manage
@@ -555,7 +568,7 @@ it. The result is the state when the check last ran: after restarting something 
 | only processes in containers do | `none`, with a line that counts them (green) |
 | a reboot starts another kernel | `Restart needed: kernel`, e.g. `kernel: 7.0.14-30-pve runs, a reboot starts 7.3.6-1-pve` (orange; red when the kernel came with a security update) |
 | the boot loader is set to an older kernel than the newest | `the boot loader starts …, not the newest installed …` with where that comes from (orange, also under `none`) |
-| a container with kernel packages installed | `kernel: this container (lxc) runs the host's kernel …; the kernels installed here are never booted: …` (no change of color) |
+| a container with kernel packages installed | `kernel: this container (lxc) runs the host's kernel …; a kernel installed here is never booted …`, then `apt purge …` and what else it removes (orange, under `none`) |
 | a reboot flag that is wrong | `reboot flag (/run/reboot-required) set for: …`, `wrong: …` and `clear it: restart-check --clear-reboot-flag` (orange, also under `none`) |
 | a reboot flag that is right | the same with `right: …`, next to what needs the reboot |
 | a reboot flag that cannot be judged | the same with `not judged: …` and no command (orange) |

@@ -35,8 +35,8 @@
 # kernel than the newest is a warning of its own. On x86 it also reads the version string in
 # the image of the running release, as needrestart does: a kernel rebuilt under the same name
 # (a Debian security update) runs only after a reboot as well. A container runs its host's
-# kernel, so there the kernel is not compared: a kernel package installed in a container is
-# named as never booted, and its host checks its own kernel.
+# kernel, so there the kernel is not compared, its host checks its own; a kernel package
+# installed in a container is never booted and is reported as one to remove, with the command.
 #
 # The reboot flag (/run/reboot-required, with the packages that asked for it in
 # /run/reboot-required.pkgs) is what update tools and monitoring read, unattended-upgrades and
@@ -874,10 +874,47 @@ if [ "$in_containers" -gt 0 ]
 then
     add "$(printf '%s\n' "not counted: $(counted "$in_containers" process) in containers, which their own login-warnings sees" | wrap '  ')"
 fi
-# Said, not counted: no reboot of a container starts one of these.
+# A kernel package in a container is never booted and only takes space and updates: it should
+# go. The command comes from apt's own simulation of purging the packages that own the images, so
+# it names everything apt would remove; what goes along without being a kernel package (a
+# metapackage such as wireguard requires a kernel module package) is named, as it may matter.
+# When apt would install another kernel instead, there is no command. Orange, no restart.
 if [ -n "$container_kernels" ]
 then
-    add "$(printf '%s\n' "kernel: this container ($container) runs the host's kernel $running; the kernels installed here are never booted: $(joined "$container_kernels" ', ')" | wrap '  ')"
+    if [ "$colour" = "$green" ]
+    then
+        colour=$orange
+    fi
+    add "$(printf '%s\n' "kernel: this container ($container) runs the host's kernel $running; a kernel installed here is never booted and only takes space and updates: $(joined "$container_kernels" ', ')" | wrap '  ')"
+    kernel_packages=$(for v in $container_kernels
+        do
+            owners_of "$BOOT/vmlinuz-$v"
+            owners_of "$BOOT/vmlinux-$v"
+        done | LC_ALL=C sort -u)
+    if [ -n "$kernel_packages" ]
+    then
+        purge_status=0
+        purge_sim=$(LC_ALL=C timeout 60 apt-get -s -o Debug::NoLocking=1 -o Dir::Cache::pkgcache= \
+            -o Dir::Cache::srcpkgcache= purge $kernel_packages 2>&1) || purge_status=$?
+        purged=$(printf '%s\n' "$purge_sim" | sed -n 's/^Purg \([^ ]*\).*/\1/p' | sed 's/:.*//' | LC_ALL=C sort -u)
+        installed_instead=$(printf '%s\n' "$purge_sim" | sed -n 's/^Inst \([^ ]*\).*/\1/p' | sed 's/:.*//' | LC_ALL=C sort -u)
+        if [ "$purge_status" -ne 0 ] || [ -z "$purged" ]
+        then
+            add "  remove them (apt could not simulate it, check what else goes):"
+            add "$(printf '%s\n' $kernel_packages | command_lines '    ' 'apt purge')"
+        elif [ -n "$installed_instead" ]
+        then
+            add "$(printf '%s\n' "purging $(joined "$kernel_packages" ' ') would make apt install $(joined "$installed_instead" ' ') instead, as something requires a kernel package; see apt-get -s purge" | wrap '  ')"
+        else
+            add "  remove them:"
+            add "$(printf '%s\n' $purged | command_lines '    ' 'apt purge')"
+            also=$(printf '%s\n' "$purged" | grep -vxF -- "$kernel_packages" | grep -vE '^linux-(image|headers|modules)-')
+            if [ -n "$also" ]
+            then
+                add "$(printf '%s\n' "this also removes what requires a kernel package: $(joined "$also" ' ')" | wrap '  ')"
+            fi
+        fi
+    fi
 fi
 
 printf '%s%s\n%s%s%s\n' "$colour" "$title" "$lines" "$footer" "$reset" | publish "$FILE"

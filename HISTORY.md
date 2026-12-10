@@ -1038,3 +1038,27 @@ kernel`, the old result, so the kernel check is kept where it belongs), a contai
 in a container. Five copies with one rule taken out fail there.
 
 Version 8.0.1: a fix.
+
+## 2026-12-10 - 8.1.0: the kernel has to go
+
+Before 8.0.1 was pushed, the user objected to the neutral note: the answer is not to ignore the
+kernel but to report that it has to be uninstalled, as a kernel has no business in an LXC
+container. Measured on that host: Debian's metapackage `wireguard` requires `wireguard-modules |
+wireguard-dkms`, `linux-image-rt-amd64` provides `wireguard-modules`, and so `apt install wireguard`
+had brought the RT kernel in December 2025, updated every month since (94 MB in `/boot`, 210 MB in
+`/lib/modules`). Simulating the removal showed two traps: purging the kernel purges `wireguard`
+too, and naming `wireguard-tools+` on the same command line made apt install another kernel,
+because `wireguard-tools` recommends the module.
+
+So the report takes its command from apt's own simulation of purging the packages that own the
+kernel images: the command names everything apt would remove, a package that goes along without
+being a kernel package is named in a line of its own, and when apt would install another kernel
+instead, the section warns and gives no command. It stays in the restart section, where the
+container and the kernels are already known, in orange under `Restart needed: none`, since
+nothing needs a restart.
+
+Tested with two more fake states (apt would install another kernel; apt cannot simulate) and the
+first state now with the simulation measured on the host; five more copies with one rule taken out
+fail there.
+
+Version 8.1.0: a new message with a command, a small addition.

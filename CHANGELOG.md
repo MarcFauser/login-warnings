@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.1.0] - 2026-12-10
+
+### Changed
+
+- A kernel package installed in a container is reported as one to remove, in orange under
+  `Restart needed: none`, instead of a neutral note: it is never booted and only takes space and
+  updates. The `apt purge` command comes from apt's simulation of purging the packages that own
+  the kernel images, so it names everything apt would remove, and what goes along without being a
+  kernel package (on an LXC guest: `wireguard`, which requires a kernel module package) is named
+  in a line of its own. When apt would install another kernel instead, there is no command.
+
 ## [8.0.1] - 2026-12-10
 
 ### Fixed
