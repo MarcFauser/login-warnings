@@ -38,7 +38,7 @@ Six checks so far:
 | `ssh-password` | Whether the SSH server accepts password logins, where the setting comes from, and how to allow keys only. |
 | `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; red when one of the files or the kernel came with a security update. |
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
-| `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands. |
+| `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
 
 ## How it works
 
@@ -682,7 +682,9 @@ of that line in nodejs.org's `index.tab`, the list nvm itself reads; pre-release
 The security releases since the installed version are named (the list's `security` column), and
 the end of life comes from the schedule of the Node.js Release working group (`schedule.json` in
 `nodejs/Release`). An older installed version of the same line is left over: the section gives
-`nvm uninstall` for it when nothing runs on it, and otherwise names what still runs on it.
+`nvm uninstall` for it when nothing runs on it and no systemd unit names it. Otherwise it names
+what still runs on it, says how that moves to the newest version, and gives `nvm uninstall` for
+afterwards (see below).
 
 ```text
 Node.js (nvm): SECURITY UPDATE
@@ -704,6 +706,46 @@ section names it until then, in red while the old version lacks a security relea
 directory that belongs to another account, the section says so (`install it (as <account>):`),
 and the command is run as that account.
 
+### Moving the programs
+
+Once the new version is installed, the section says how each program on the old one moves:
+
+```text
+    v26.14.0 (installed) still in use by: pm2-root.service; move them to
+    v26.15.0
+    security releases since v26.14.0: v26.15.0 (2026-12-07)
+    move pm2-root.service and its apps to v26.15.0 (pm2 writes the unit
+    anew):
+      . /root/.nvm/nvm.sh && nvm use v26.15.0 && pm2 startup systemd -u \
+        root --hp /root && systemctl daemon-reload && systemctl restart \
+        pm2-root && pm2 restart all --update-env && pm2 save
+    after that, remove v26.14.0:
+      . /root/.nvm/nvm.sh && nvm uninstall v26.14.0
+```
+
+- **A service that `pm2 startup` made** (its `ExecStart` runs `pm2 resurrect`) names the version
+  twice: the unit has the versioned `PATH` and `pm2` path, and pm2 keeps each app's environment
+  from its first start, `PATH` included, so a restart of the app alone stays on the old version.
+  `pm2 startup`, run from the new version, writes the unit anew with its own path and the shell's
+  `PATH`, and `restart --update-env` lays the shell's environment over the app's saved one (pm2
+  merges the two, so the app's own variables stay; read in pm2 7.1.2). `pm2 save` keeps that for
+  the next boot. When pm2 is not installed in the new version, the command installs it first.
+  The command is given for a service that runs pm2 as root with `PM2_HOME` in root's home and an
+  nvm directory of root; otherwise the section names the steps, because `pm2 startup` needs root
+  while the rest runs as the service's account.
+- **Another service** is pointed at the new version where its unit files name the old one; the
+  section lists those files (drop-ins included) and gives `systemctl daemon-reload && systemctl
+  restart <unit>`. If none of them names it, the service takes its Node.js from somewhere the
+  check cannot see, and the section says to restart it and check again.
+- **A program outside a service** is named with its PID, to be stopped and started again.
+
+`nvm uninstall` is given for after the move, for a version that is still installed. A version that
+nothing runs on but that a unit file names (a stopped service, a timer) gets no `nvm uninstall`:
+the unit would fail at its next start. The section lists the files instead. Unit files are searched
+in `/etc/systemd/system`, `/run/systemd/system`, `/usr/local/lib/systemd/system` and
+`/usr/lib/systemd/system`. A line past its end of life moves the same way once a supported LTS line
+is installed in the same nvm directory, and is removable then when nothing runs on it.
+
 The two lists are downloaded into `/var/cache/login-warnings` after an apt update when the copy is
 older than three hours, by hand when it is older than ten minutes, and at boot or after dpkg only
 when there is no usable copy. On a host where something runs `apt update` every few minutes
@@ -716,8 +758,11 @@ Processes in containers are only counted; their own login-warnings sees them.
 | every installed version is the newest of its line | `Node.js (nvm): up to date`, each line with its LTS name and end of life, and what runs on it (green) |
 | a newer release without a security fix | `Node.js (nvm): update`, the versions and the `nvm install` command (orange) |
 | a security release that the installed or a running version lacks | `Node.js (nvm): SECURITY UPDATE`, the releases with their dates (red) |
-| a line past its end of life with a program on it | `Node.js (nvm): END OF LIFE`, with an `nvm install` command for the newest LTS line (red; orange when nothing runs on it) |
-| a version left over, a line the list does not have, no schedule, a list older than two days | an extra line (orange, also under `up to date`) |
+| a line past its end of life with a program on it | `Node.js (nvm): END OF LIFE`, with an `nvm install` command for the newest LTS line, or, once that is installed, how the program moves there (red; orange when nothing runs on it) |
+| a program still on an older version than the newest installed | `still in use by:`, how it moves (the pm2 commands, the unit files to change, or a restart), then `nvm uninstall` (red while the older version lacks a security release, else orange) |
+| an older version that nothing runs on and no unit names | `not in use; remove it:` and `nvm uninstall` (orange) |
+| an older version that nothing runs on but a unit file names | `not running, but named in:` and the files, no `nvm uninstall` (orange) |
+| a line the list does not have, no schedule, a list older than two days | an extra line (orange, also under `up to date`) |
 | no nvm directory with a Node.js | `Node.js (nvm): NOTHING CHECKED` (orange) |
 | no release list, and none could be downloaded | `Node.js (nvm): CHECK FAILED` with the downloader's message, then the last successful result (orange); exit status 1 |
 

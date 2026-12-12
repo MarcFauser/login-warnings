@@ -30,8 +30,12 @@
 # the newest release of the line, and the security releases after it are named; the section gives
 # the nvm command that installs the newest release with the global packages (pm2 and the like) of
 # the installed one. An older installed version of the line is left over: removable when nothing
-# runs on it, else the programs on it still need to move. A line past its end of life is red
-# when something runs on it, orange otherwise.
+# runs on it and no systemd unit names it, else the programs on it still need to move, and the
+# section says how (a service made by pm2 startup: the pm2 commands that write its unit anew and
+# move its apps; another service: the unit files that name the old version; a program outside a
+# service: restart it), then gives nvm uninstall for afterwards. A line past its end of life is
+# red when something runs on it, orange otherwise; once a supported LTS line is installed, its
+# programs move there the same way.
 #
 # Runs after every boot, dpkg run and apt update (login-warnings). Run it by hand at any time, as
 # root, also after moving a program to another Node.js.
@@ -53,6 +57,9 @@ INDEX_URL=https://nodejs.org/dist/index.tab
 SCHEDULE_URL=https://raw.githubusercontent.com/nodejs/Release/main/schedule.json
 # Read for the running programs; redirected by the tests.
 PROC=/proc
+# Where systemd reads unit files, in its order: searched for the units that name a version, and
+# read to tell how a service moves to another one. Redirected by the tests.
+UNIT_DIRS="/etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system"
 # Seconds: refresh after an apt update when the copy is older than REFRESH_AGE, by hand when it is
 # older than MANUAL_AGE; a copy older than STALE_AGE turns the section orange.
 REFRESH_AGE=10800
@@ -425,6 +432,100 @@ lower()
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | sed -n 1p)" = "$1" ]
 }
 
+# The unit files that name version $2 of nvm directory $1, one per line. A unit that only names
+# the version starts nothing on it until it is started, and then fails once the version is gone.
+units_naming()
+{
+    grep -rlF -- "$1/versions/node/$2/" $UNIT_DIRS 2>/dev/null | LC_ALL=C sort -u
+}
+
+# The unit a unit file belongs to: its name, or for a drop-in the name of its .d directory.
+unit_of()
+{
+    case ${1%/*} in
+        *.d) u=${1%/*}; u=${u##*/}; echo "${u%.d}" ;;
+        *) echo "${1##*/}" ;;
+    esac
+}
+
+# The file systemd reads for unit $1: the first in UNIT_DIRS.
+unit_file()
+{
+    for d in $UNIT_DIRS
+    do
+        if [ -f "$d/$1" ]
+        then
+            echo "$d/$1"
+            return 0
+        fi
+    done
+}
+
+# How the programs on version $2 of nvm directory $1 move to version $3; $4 the programs, one per
+# line, a systemd service or "<comm> (pid <n>)". A service that pm2 startup made (ExecStart runs
+# "pm2 resurrect") names the version in its unit, and pm2 keeps the PATH of each app from its
+# first start: pm2 startup, run from the new version, writes the unit anew, and restart
+# --update-env lays the shell's environment over the app's saved one. Another service is pointed
+# at the new version where its unit names the old one.
+move_lines()
+{
+    for m_what in $(printf '%s\n' "$4" | tr ' ' '\001')
+    do
+        m_what=$(printf '%s\n' "$m_what" | tr '\001' ' ')
+        case $m_what in
+            *.service) ;;
+            *)
+                add "$(printf '%s\n' "$m_what: stop it and start it again on $3" | wrap '    ')"
+                continue
+                ;;
+        esac
+        m_file=$(unit_file "$m_what")
+        if [ -n "$m_file" ] && grep -E '^ExecStart=.*/pm2 resurrect *$' "$m_file" >/dev/null
+        then
+            m_user=$(sed -n 's/^User=//p' "$m_file" | sed -n '$p')
+            m_user=${m_user:-root}
+            m_home=$(getent passwd | awk -F: -v u="$m_user" '$1 == u { print $6 }' | sed -n 1p)
+            m_pm2_home=$(sed -n 's/^Environment=PM2_HOME=//p' "$m_file" | sed -n '$p')
+            # The pm2 commands in a root shell reach the daemon in /root/.pm2: given only when the
+            # service runs pm2 as root with that home, and root owns the nvm directory.
+            if [ "$m_user" = root ] && [ -z "$as" ] && [ -n "$m_home" ] \
+                && { [ -z "$m_pm2_home" ] || [ "$m_pm2_home" = "$m_home/.pm2" ]; }
+            then
+                m_install=""
+                if [ ! -x "$1/versions/node/$3/bin/pm2" ]
+                then
+                    m_install="npm install -g pm2 && "
+                fi
+                add "$(printf '%s\n' "move $m_what and its apps to $3 (pm2 writes the unit anew):" | wrap '    ')"
+                add "$(printf '%s\n' "nvm use $3 && ${m_install}pm2 startup systemd -u $m_user --hp $m_home && systemctl daemon-reload && systemctl restart ${m_what%.service} && pm2 restart all --update-env && pm2 save" \
+                    | command_lines '      ' "$nvm_sh")"
+            else
+                m_hp=${m_pm2_home%/.pm2}
+                m_hp=${m_hp:-$m_home}
+                add "$(printf '%s\n' "move $m_what and its apps to $3: as root, pm2 startup systemd -u $m_user --hp $m_hp with $3 first in PATH, and systemctl restart ${m_what%.service}; then, as $m_user with $3 first in PATH, pm2 restart all --update-env and pm2 save" | wrap '    ')"
+            fi
+            continue
+        fi
+        m_named=$(units_naming "$1" "$2" | while IFS= read -r f
+            do
+                if [ "$(unit_of "$f")" = "$m_what" ]
+                then
+                    printf '%s\n' "$f"
+                fi
+            done)
+        if [ -n "$m_named" ]
+        then
+            add "$(printf '%s\n' "$m_what names $2 in:" | wrap '    ')"
+            add "$(printf '%s\n' "$m_named" | sed 's/^/      /')"
+            add "$(printf '%s\n' "point it to $3 there, then:" | wrap '    ')"
+            add "$(printf '%s\n' "systemctl restart $m_what" | command_lines '      ' 'systemctl daemon-reload &&')"
+        else
+            add "$(printf '%s\n' "$m_what: its unit does not name $2, so where it takes Node.js from is not known here; restart it and check again:" | wrap '    ')"
+            add "      systemctl restart $m_what"
+        fi
+    done
+}
+
 # The newest LTS line of the list, for a line past its end of life: "<major> (LTS <name>)".
 newest_lts=$(awk -F '\t' '
     NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
@@ -439,6 +540,36 @@ add()
 {
     lines="$lines$1
 "
+}
+
+# How version $1 of a line is left behind, $2 "installed" or "no longer installed" (removed while
+# still running): the programs on it ($3, one per line) move to move_to, and then it can go. With
+# nothing running on it, it can go at once, unless a unit names it.
+leave()
+{
+    if [ -n "$3" ]
+    then
+        if [ -n "$move_to" ]
+        then
+            move_lines "$nvm_dir" "$1" "$move_to" "$3"
+            if [ "$2" = installed ]
+            then
+                add "    after that, remove $1$as:"
+                add "$(printf '%s\n' "nvm uninstall $1" | command_lines '      ' "$nvm_sh")"
+            fi
+        fi
+        return 0
+    fi
+    l_named=$(units_naming "$nvm_dir" "$1")
+    if [ -n "$l_named" ]
+    then
+        add "    $1 installed, not running, but named in:"
+        add "$(printf '%s\n' "$l_named" | sed 's/^/      /')"
+        add "$(printf '%s\n' "point them to ${move_to:-another version} before removing it" | wrap '    ')"
+        return 0
+    fi
+    add "    $1 installed, not in use; remove it$as:"
+    add "$(printf '%s\n' "nvm uninstall $1" | command_lines '      ' "$nvm_sh")"
 }
 
 security=0
@@ -494,6 +625,19 @@ do
         fi
         add "$(printf '%s\n' "$nvm_dir: Node.js $major ($about)" | wrap '  ')"
 
+        # Where the programs of this line move: its newest installed version, or for a line past
+        # its end of life the newest installed version of the newest LTS line, if there is one.
+        target=$(printf '%s\n' "$newest_lts" | cut -f1)
+        move_to=$newest_installed
+        if [ "$eol" -eq 1 ]
+        then
+            move_to=""
+            if [ -n "$target" ] && [ "$target" != "$major" ]
+            then
+                move_to=$(printf '%s\n' "$installed" | grep -E "^v$target\." | sed -n '$p')
+            fi
+        fi
+
         if [ "$eol" -eq 1 ]
         then
             if [ -n "$line_running" ]
@@ -502,8 +646,10 @@ do
             else
                 other=1
             fi
-            target=$(printf '%s\n' "$newest_lts" | cut -f1)
-            if [ -n "$target" ]
+            if [ -n "$move_to" ]
+            then
+                add "$(printf '%s\n' "no more releases, also no security fixes; Node.js $target is installed ($move_to)" | wrap '    ')"
+            elif [ -n "$target" ]
             then
                 add "$(printf '%s\n' "no more releases, also no security fixes; move to a supported line, e.g. Node.js $target$as:" | wrap '    ')"
                 add "$(printf '%s\n' "nvm install ${newest_installed:+--reinstall-packages-from=$newest_installed }$target" | command_lines '      ' "$nvm_sh")"
@@ -543,6 +689,12 @@ do
             then
                 add "$(printf '%s\n' "$newest_installed in use by: $(printf '%s\n' "$users" | joined)" | wrap '    ')"
             fi
+            # A line past its end of life is left once a supported line is installed.
+            if [ "$eol" -eq 1 ] && [ -n "$move_to" ]
+            then
+                leave "$newest_installed" installed "$(printf '%s\n' "$line_running" | awk -F '\t' -v v="$newest_installed" \
+                    '$1 == v { print $3 }' | LC_ALL=C sort -u)"
+            fi
         fi
 
         # Older versions of the line, installed or removed while still running.
@@ -559,8 +711,7 @@ do
             if [ -z "$users" ]
             then
                 other=1
-                add "    $v installed, not in use; remove it$as:"
-                add "$(printf '%s\n' "nvm uninstall $v" | command_lines '      ' "$nvm_sh")"
+                leave "$v" "$state" ""
                 continue
             fi
             older_since=$(line_info "$major" "$v" | cut -f4)
@@ -570,11 +721,12 @@ do
             else
                 update=1
             fi
-            add "$(printf '%s\n' "$v ($state) still in use by: $(printf '%s\n' "$users" | joined)${newest_installed:+; move them to $newest_installed}" | wrap '    ')"
+            add "$(printf '%s\n' "$v ($state) still in use by: $(printf '%s\n' "$users" | joined)${move_to:+; move them to $move_to}" | wrap '    ')"
             if [ -n "$older_since" ]
             then
                 add "$(printf '%s\n' "security releases since $v: $older_since" | wrap '    ')"
             fi
+            leave "$v" "$state" "$users"
         done
     done
 done

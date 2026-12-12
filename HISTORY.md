@@ -1062,3 +1062,43 @@ first state now with the simulation measured on the host; five more copies with 
 fail there.
 
 Version 8.1.0: a new message with a command, a small addition.
+
+## 2026-12-12 - 8.2.0: how a program moves, and when the old version can go
+
+Two days after installing Node.js 26.15.0 on the Uptime Kuma host with the command the section gave,
+the user saw `SECURITY UPDATE` still, also after a reboot: "v26.14.0 (installed) still in use by:
+pm2-root.service; move them to v26.15.0". The section said what to do, not how, and it offered
+`nvm uninstall` for the old version only once nothing ran on it, which a reboot could not bring
+about. Measured on the host: the unit that `pm2 startup` had written on 2026-12-01 named v26.14.0
+in its `PATH`, `ExecStart`, `ExecReload` and `ExecStop`, and the `PATH` pm2 had saved for the app
+(`dump.pm2`) named it too, so both the daemon and the app came back on v26.14.0 at every boot.
+
+The commands follow what the host's own update script had done end to end on 2026-12-01, and were
+read in pm2 7.1.2 on the host before they went into the check:
+
+- `pm2 startup` writes the unit with the path of the pm2 that runs it and with the shell's `PATH`
+  (the node's directory appended if missing), so running it after `nvm use <new>` points the unit
+  at the new version. As root it writes the file and runs `systemctl enable`, and on success it
+  exits with 0, so the next command of an `&&` chain runs.
+- The app's node is not the daemon's: pm2 spawns an app whose interpreter is `node` with the app's
+  saved environment, so `PATH` decides. `restart --update-env` filters the shell's environment and
+  the daemon lays it over the saved one with `Utility.extend`, so the app's own variables stay. The
+  host's script ran it from an empty environment; by the source, the shell's works as well, and the
+  check gives a command a person runs in a shell.
+
+A service that is not pm2's is pointed at the new version where its unit files name the old one,
+and the section lists them; the check cannot know a wrapper script or a symlink. Writing the tests
+also showed a gap next to the user's question: a version that nothing runs on was offered for
+`nvm uninstall` even when a stopped service named it, which would fail at its next start. Such a
+version now gets the list of files instead of the command.
+
+Tested with ten new fake states and four earlier ones extended, the pm2 unit in the shape the host's
+`pm2 startup` wrote: the move with and without pm2 in the new version, a `PM2_HOME` a root shell does
+not reach, the old version still named after the move and no longer named, a version removed while
+pm2 still ran on it (the move, nothing to remove), a line past its end of life with Node.js 26
+installed, in use and not, another service with a drop-in next to an unrelated unit, a service whose
+unit names no version, a program in a session, a stopped service, and pm2 of another account.
+Eleven new copies with one rule taken out fail there. On the host, from a temporary copy: the move
+and the uninstall for v26.14.0 in 301 ms, nothing written outside the temporary folder.
+
+Version 8.2.0: commands added to an existing check, a small addition like 8.1.0.

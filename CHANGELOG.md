@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.2.0] - 2026-12-12
+
+### Added
+
+- `nvm-node` says how a program on an older Node.js moves to the newest installed one, and gives
+  `nvm uninstall` for the old version afterwards. Until now it only said "move them to", and
+  `nvm uninstall` came only once nothing ran on the old version. For a service that `pm2 startup`
+  made: the command that writes the unit anew from the new version (`pm2 startup`), restarts the
+  pm2 daemon, restarts the apps with `--update-env` so that they leave the `PATH` pm2 kept from
+  their first start, and saves the list (installing pm2 into the new version first if it is
+  missing). For another service: the unit files that name the old version and the restart. For a
+  program outside a service: its PID. A line past its end of life moves the same way once a
+  supported LTS line is installed.
+
+### Changed
+
+- An older version that nothing runs on but that a systemd unit file names (a stopped service)
+  no longer gets `nvm uninstall`: the unit would fail at its next start. The files are listed
+  instead.
+
 ## [8.1.0] - 2026-12-10
 
 ### Changed
