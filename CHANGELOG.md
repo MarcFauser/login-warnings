@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [8.2.1] - 2026-12-12
+
+### Changed
+
+- README brought up to date: the introduction names all six checks, the `restart` row of the
+  overview names the reboot flag and kernel packages in a container, and both example displays
+  (at the top and under Update) are real displays of 8.2.0 and 8.1.0 instead of 4.0.0 and 3.3.0.
+  On a server only the version number changes.
+
 ## [8.2.0] - 2026-12-12
 
 ### Added

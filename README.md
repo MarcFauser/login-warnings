@@ -1,42 +1,54 @@
 # login-warnings
 
 Warnings that every interactive login shell on a Debian server shows, in every terminal
-window. Each check writes one section of the display into `/run/login-warnings`, always with
-the time it ran: green when all is well, orange when something needs attention, red for
-security updates.
+window: package updates and leftovers, programs and a kernel that only a restart brings up to
+date, password logins over SSH, PostgreSQL databases with an outdated collation version, ZFS
+volumes without their link, and Node.js installed with nvm. Each check writes one section of the
+display into `/run/login-warnings`, always with the time it ran, and where something is to do,
+the command that does it: green when all is well, orange when something needs attention, red
+when it is urgent, such as a security fix that is not installed or not yet running.
 
 ```
------ login-warnings v4.0.0 --------------------------------------------
-Package updates: 3 (0 security)
-  libpq5 postgresql-18 postgresql-client-common
-  show: apt list --upgradable
-  lists from 2026-11-12 21:53:09 +01:00 (50 min ago)
-  checked 2026-11-12 22:43:09 +01:00 (at boot)
+----- login-warnings v8.2.0 --------------------------------------------
+Package updates: none
+  lists from 2026-12-12 20:53:04 +01:00 (0 min ago)
+  checked 2026-12-12 20:53:06 +01:00 (after apt update)
   check again: apt-updates-check
 
-PostgreSQL collation: OK
-  clusters: port 5432
-  checked 2026-11-12 22:43:09 +01:00 (at boot)
-  check again: pg-collation-check
+Node.js (nvm): up to date
+  /root/.nvm: Node.js 26 (LTS Lithium, supported until 2029-04-30)
+    v26.15.0 installed, the newest
+    v26.15.0 in use by: pm2-root.service
+  release list from 2026-12-12 18:48:08 +01:00 (nodejs.org)
+  checked 2026-12-12 20:53:08 +01:00 (after apt update)
+  check again: nvm-node-check
+
+Restart needed: none
+  no program of 109 processes uses a replaced file
+  checked 2026-12-12 20:53:08 +01:00 (after apt update)
+  check again: restart-check
 
 SSH password login: OFF
   sshd offers: publickey
-  checked 2026-11-12 22:43:09 +01:00 (at boot)
+  checked 2026-12-12 20:53:08 +01:00 (after apt update)
   check again: ssh-password-check
 
------ latest release checked 2026-11-12 23:06:35 +01:00 ----------------
+----- latest release checked 2026-12-12 20:53:09 +01:00 ----------------
 ```
+
+Each server shows only the checks that fit it (see [Choosing the checks](#choosing-the-checks)):
+this one has no PostgreSQL and no ZFS volumes.
 
 Every line stays below 80 columns, so nothing wraps in a normal terminal window.
 
-Six checks so far:
+Six checks:
 
 | Check | Reports |
 | --- | --- |
 | `apt-updates` | Package updates offered by the package lists, by name, security updates separately, how old the lists are, installed packages that no package source offers any more (in use, or left over from an older release), config files of removed packages that can go or must stay, and the `apt purge` command for exactly what can go; packages `apt autoremove` would remove, with an `apt remove` command for exactly those. |
 | `pg-collation` | PostgreSQL databases whose collation version no longer matches glibc, with a fix script. Covers the Debian/PGDG clusters, the PostgreSQL bundled with the GitLab Linux package and PostgreSQL in Docker containers, and names any other PostgreSQL server on the host as not checked. |
 | `ssh-password` | Whether the SSH server accepts password logins, where the setting comes from, and how to allow keys only. |
-| `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; red when one of the files or the kernel came with a security update. |
+| `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; whether the reboot flag (`/run/reboot-required`) is right, with a command that clears a wrong one; kernel packages installed in a container, which never boots them; red when one of the files or the kernel came with a security update. |
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
 | `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
 
@@ -814,14 +826,22 @@ top, a newer release in an orange section, and at the bottom when the latest rel
 checked:
 
 ```
------ login-warnings v3.3.0 --------------------------------------------
-...
+----- login-warnings v8.1.0 --------------------------------------------
+Package updates: none
+  lists from 2026-12-11 19:56:24 +01:00 (24 h ago)
+  checked 2026-12-12 20:52:51 +01:00 (by hand)
+  check again: apt-updates-check
 
-login-warnings: v3.4.0 available
-  installed: v3.3.0
+Restart needed: none
+  no program of 32 processes uses a replaced file
+  checked 2026-12-12 20:52:53 +01:00 (by hand)
+  check again: restart-check
+
+login-warnings: v8.2.0 available
+  installed: v8.1.0
   update: login-warnings update
 
------ latest release checked 2026-11-12 23:06:35 +01:00 ----------------
+----- latest release checked 2026-12-12 20:52:53 +01:00 ----------------
 ```
 
 A login itself never goes online. If GitHub cannot be reached, the old answer stays and the
