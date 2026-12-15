@@ -4,6 +4,28 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.0.0] - 2026-12-15
+
+### Added
+
+- New check `failed-units`: the systemd units in the state "failed", in red, each with when it
+  failed and why (exit status, signal, timeout, started too often, out of memory and the other
+  results systemd records), what started it (for a timer, its next run), and the commands that
+  show why (`journalctl`), start it again and clear the state (`systemctl reset-failed`). A unit
+  whose unit file is gone, masked or broken gets no start command. Registered wherever systemd is
+  the init system.
+- Live checks: `failed-units` writes no file and does not run at boot, after dpkg or after apt
+  update, because a unit can fail at any time, a timer's job at night for example, and a result
+  from the last of those runs would show an all-clear that is no longer true. `login-warnings
+  show` runs it each time it shows the display, as the user who logs in (it asks systemd, a few
+  milliseconds, no root needed). A live check that does not finish within 10 seconds or prints
+  nothing gets a `CHECK FAILED` section, so the display never hangs and never leaves it out
+  silently. `login-warnings enable` shows its section at once as well.
+
+### Changed
+
+- The example display at the top of the README is a real one of 9.0.0.
+
 ## [8.2.1] - 2026-12-12
 
 ### Changed

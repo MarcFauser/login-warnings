@@ -1102,3 +1102,57 @@ Eleven new copies with one rule taken out fail there. On the host, from a tempor
 and the uninstall for v26.14.0 in 301 ms, nothing written outside the temporary folder.
 
 Version 8.2.0: commands added to an existing check, a small addition like 8.1.0.
+
+## 2026-12-15 - 9.0.0: failed units, asked each time the display is shown
+
+A new CI runner host rebuilds, every night from a timer, the container image its jobs run in. When
+that run fails, the old image stays and the unit stays failed, and nothing in the login display
+said so: it would show only in `systemctl --failed`, in the unit's journal, or later in a job.
+None of the six checks looked at failed units (no `--failed`, `is-failed` or `state=failed` in
+8.2.1, while `systemctl` appears in nine of its files). The case had happened before: during the
+first installations, a wake-on-LAN unit on a media server had failed on every one of its runs
+since the last boot, 127 of them, and was found only because the installation looked at
+`systemctl is-system-running`.
+
+The check could not run like the others. They run at boot, after dpkg and after apt update,
+because what they report changes with those events; a unit fails at any time, and a result from
+the last apt update would show "none" all night after the job failed at three. So it is the first
+live check: `login-warnings show` runs it each time it shows the display, and it writes nothing.
+That is affordable only because it is cheap and needs no rights: `systemctl list-units
+--state=failed` took 4 to 9 ms on four Debian 13 hosts (a container, two VMs, a Proxmox VE host)
+and a WSL instance, also as `nobody`, and the full list the check reads instead (it counts the
+units for the all-clear from the same answer) 9 ms on the WSL instance. All five had no failed unit, so the check has no list of units to ignore; one
+can be added when a real one shows up. A live check cannot keep a last result, so instead it
+gets time limits: 3 seconds for each question to systemd, 10 for the whole check, after which the
+display shows `CHECK FAILED` and goes on rather than hold up a login.
+
+Three formats were measured rather than assumed. `--timestamp=unix` turns `StateChangeTimestamp`
+into `@<seconds>` but leaves a timer's `NextElapseUSecRealtime` as local text with a zone
+abbreviation, so the next run comes from `systemctl list-timers --output=json` (microseconds).
+`systemctl show -.mount` is refused as an option, so the check passes `--` before every unit and
+the printed commands do the same for names that start with a dash. Names with systemd's escapes
+(`dev-disk-by\x2ddiskseq-25.device` on the WSL instance) lose their backslash in a shell unless
+quoted, so the printed commands quote them. A result of `exit-code` with an exit status of 0
+means a command other than the main one failed (`ExecStartPre=`, for one), so the section says
+that instead of "exit status 0".
+
+Red was the user's choice: in this display red has stood for what is urgent, a security fix not
+installed or not running, and orange would have fit "needs a look"; but a failed unit is a fault
+on the server, whatever the unit is.
+
+Tested with 27 fake states of the check (each result systemd records, two triggers, a timer
+without a next run, a unit file gone, masked or broken, names with a dash and with escapes, a name
+too long for the line, systemd failing, hanging, missing, or listing nothing) and 10 of
+`login-warnings` (the live section in its place, the time limit, a missing command, empty output,
+a first line that is not a command, the runs at boot and after dpkg without it, `enable`, a check
+switched off); 24 copies with one mistake each fail there. One of them first went through: with
+the "exit status 0" rule taken out, the tests still passed, because their only such unit had a
+main process that never ran; a unit whose main process exited with 0 and whose
+`ExecStartPost=` failed was added. End to end against a real systemd, without touching the system
+manager: a copy that asks the WSL instance's user manager found a timer job that failed on
+purpose, with its exit status and the timer's next run, and showed "none" again after
+`systemctl --user reset-failed`. On the CI runner host, from a temporary folder: 292 loaded
+units, none failed, the check in 24 ms and the whole display as `nobody` in 32 ms, the results of
+the other checks untouched; the display at the top of the README is that run.
+
+Version 9.0.0: a new check.

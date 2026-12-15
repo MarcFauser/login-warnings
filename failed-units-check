@@ -1,0 +1,233 @@
+#!/bin/sh
+# failed-units-check
+#
+# Lists the systemd units in the state "failed": a service that exited with an error, was
+# killed, did not finish in time or failed too often in a row, and also mount, socket, swap,
+# timer and other units that failed. For each one it says when and why, what started it (for a
+# timer, its next run), and gives the commands that show why, start it again and clear the
+# state. Red when a unit has failed, green when none has, orange when systemd cannot be asked.
+#
+# Unlike the other checks it writes no file and is not run at boot, after dpkg or after apt
+# update: a unit can fail at any time, a timer's job at night for example, and a result from
+# the last of those runs would show an all-clear that is no longer true. login-warnings runs
+# it each time it shows its display (a live check). It asks systemd, which takes a few
+# milliseconds and needs no root. A unit stays failed until it is started again successfully
+# (by hand, by its timer or as a dependency), until "systemctl reset-failed" clears it, or
+# until the next boot.
+#
+# Only the units of the system manager are listed, not those of users' own managers
+# (systemctl --user).
+#
+# Usage: failed-units-check
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+
+# Exists while systemd is the init system (what sd_booted() tests).
+SYSTEMD_RUN=/run/systemd/system
+# Seconds systemd gets to answer each question; login-warnings gives the whole check 10.
+WAIT=3
+
+if [ $# -ne 0 ]
+then
+    echo "Usage: failed-units-check" >&2
+    exit 2
+fi
+
+checked_at=$(date '+%Y-%m-%d %H:%M:%S %:z')
+
+# Red (index 196 of the 256-color palette) for failed units, orange (index 208) when nothing
+# could be checked, green for the all-clear.
+red=$(printf '\033[38;5;196m')
+orange=$(printf '\033[38;5;208m')
+green=$(printf '\033[32m')
+reset=$(printf '\033[0m')
+
+# Text wrapped at word boundaries and indented by the given prefix, below 80 columns. The other
+# checks keep four columns spare for their last result, which a live check does not repeat.
+wrap()
+{
+    fold -s -w $((79 - ${#1})) | sed 's/ *$//' | sed "s/^/$1/"
+}
+
+footer="  checked $checked_at (live, every time this is shown)
+  check again: failed-units-check"
+
+# CHECK FAILED with the reason (already indented). A live check keeps no last result to show.
+fail()
+{
+    printf '%sFailed units: CHECK FAILED\n%s\n%s%s\n' "$orange" "$1" "$footer" "$reset"
+    exit 1
+}
+
+if [ ! -d "$SYSTEMD_RUN" ]
+then
+    printf '%sFailed units: NOTHING CHECKED\n  systemd is not the init system here (no %s)\n  switch the check off: login-warnings disable failed-units\n%s%s\n' \
+        "$orange" "$SYSTEMD_RUN" "$footer" "$reset"
+    exit 0
+fi
+
+# Every loaded unit, one per line: name, load state, active state, sub state, description. The
+# failed ones have the active state "failed", which is what --state=failed selects; listing all
+# of them gives the count for the all-clear as well, from the same answer.
+all=$(timeout "$WAIT" systemctl list-units --all --no-legend --plain --no-pager 2>/dev/null)
+rc=$?
+if [ "$rc" -eq 124 ]
+then
+    fail "  systemd did not answer within $WAIT seconds (systemctl list-units)"
+fi
+if [ "$rc" -ne 0 ]
+then
+    err=$(timeout "$WAIT" systemctl list-units --all --no-legend --plain --no-pager 2>&1 >/dev/null)
+    fail "$(printf 'systemctl list-units failed (exit status %s): %s\n' "$rc" "$(printf '%s\n' "$err" | sed -n 1p)" | wrap '  ')"
+fi
+total=$(printf '%s\n' "$all" | awk 'NF { n++ } END { print n + 0 }')
+if [ "$total" -eq 0 ]
+then
+    fail "  systemd listed no units at all, which cannot be right"
+fi
+failed=$(printf '%s\n' "$all" | awk '$3 == "failed" { print $1 }')
+
+if [ -z "$failed" ]
+then
+    printf '%sFailed units: none\n  none of %s loaded units has failed\n%s%s\n' "$green" "$total" "$footer" "$reset"
+    exit 0
+fi
+
+# One property of the unit asked about last; empty if systemd did not name it.
+prop()
+{
+    printf '%s\n' "$props" | sed -n "s/^$1=//p" | sed -n 1p
+}
+
+# A time from systemd ("@<seconds since the epoch>") in the display's format; empty if none.
+at()
+{
+    case $1 in
+        @[0-9]*) date -d "$1" '+%Y-%m-%d %H:%M:%S %:z' 2>/dev/null ;;
+    esac
+}
+
+# A unit name as an argument that can be copied as it is: in single quotes when it has a
+# backslash, as systemd's escapes have (dev-disk-by\x2duuid-...).
+word()
+{
+    case $1 in
+        *\\*) printf "'%s'" "$1" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+body=""
+add()
+{
+    body="$body$1
+"
+}
+
+count=0
+for u in $failed
+do
+    count=$((count + 1))
+    props=$(timeout "$WAIT" systemctl show --timestamp=unix \
+        -p LoadState,Result,ExecMainCode,ExecMainStatus,StateChangeTimestamp,TriggeredBy -- "$u" 2>/dev/null)
+    load=$(prop LoadState)
+    result=$(prop Result)
+    code=$(prop ExecMainCode)
+    status=$(prop ExecMainStatus)
+    case $result in
+        exit-code)
+            # ExecMainCode 1 means the main process exited, with ExecMainStatus as its status.
+            # Status 0 there means another command of the unit failed (ExecStartPre=, for one).
+            if [ "$code" = 1 ] && [ -n "$status" ] && [ "$status" != 0 ]
+            then
+                reason="exit status $status"
+            else
+                reason="a command of the unit exited with an error (exit-code)"
+            fi
+            ;;
+        signal | core-dump)
+            sig=""
+            case $status in
+                '' | *[!0-9]*) ;;
+                *) sig=$(kill -l "$status" 2>/dev/null) ;;
+            esac
+            sig=${sig:+SIG$sig}
+            sig=${sig:-$status}
+            if [ "$result" = signal ]
+            then
+                reason="killed by signal ${sig:-unknown}"
+            else
+                reason="crashed with signal ${sig:-unknown}, core dumped"
+            fi
+            ;;
+        timeout) reason="did not finish in time (timeout)" ;;
+        start-limit-hit) reason="started too often in a short time (start-limit-hit)" ;;
+        oom-kill) reason="killed for lack of memory (oom-kill)" ;;
+        watchdog) reason="stopped answering its watchdog (watchdog)" ;;
+        resources) reason="could not be set up (resources)" ;;
+        '') reason="systemd gave no details (systemctl show)" ;;
+        *) reason="result: $result" ;;
+    esac
+    when=$(at "$(prop StateChangeTimestamp)")
+
+    # What starts it: a timer with its next run, or another unit (path, socket).
+    triggers=""
+    for t in $(prop TriggeredBy)
+    do
+        text="started by $t"
+        case $t in
+            *.timer)
+                json=$(timeout "$WAIT" systemctl list-timers --all --output=json --no-pager -- "$t" 2>/dev/null)
+                us=$(printf '%s\n' "$json" | sed -n 's/.*"next":\([0-9][0-9]*\).*/\1/p' | sed -n 1p)
+                next=""
+                case $us in
+                    '' | 0) ;;
+                    *) next=$(at "@$((us / 1000000))") ;;
+                esac
+                if [ -n "$next" ]
+                then
+                    text="$text, next run $next"
+                else
+                    text="$text, no next run planned"
+                fi
+                ;;
+        esac
+        triggers="${triggers:+$triggers; }$text"
+    done
+
+    unit=$(word "$u")
+    # A name that starts with a dash (-.mount, -.slice) would be read as an option.
+    case $u in
+        -*) sc_unit="-- $unit" ;;
+        *) sc_unit=$unit ;;
+    esac
+
+    add "  $u"
+    add "$(printf 'failed %s: %s\n' "${when:-at an unknown time}" "$reason" | wrap '    ')"
+    if [ -n "$triggers" ]
+    then
+        add "$(printf '%s\n' "$triggers" | wrap '    ')"
+    fi
+    add "    see why:"
+    add "      journalctl -u $unit -b -e"
+    case $load in
+        loaded | '')
+            add "    start it again:"
+            add "      systemctl start $sc_unit"
+            add "    or clear the state without starting it:"
+            ;;
+        not-found)
+            add "    its unit file is gone, so it cannot start again; clear the state:"
+            ;;
+        masked)
+            add "    it is masked, so it cannot start; clear the state:"
+            ;;
+        *)
+            add "$(printf 'its unit file has an error (%s), so it cannot start; systemctl status shows it. Clear the state:\n' "$load" | wrap '    ')"
+            ;;
+    esac
+    add "      systemctl reset-failed $sc_unit"
+done
+
+printf '%sFailed units: %s\n%s%s%s\n' "$red" "$count" "$body" "$footer" "$reset"
+exit 0

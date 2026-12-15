@@ -3,45 +3,44 @@
 Warnings that every interactive login shell on a Debian server shows, in every terminal
 window: package updates and leftovers, programs and a kernel that only a restart brings up to
 date, password logins over SSH, PostgreSQL databases with an outdated collation version, ZFS
-volumes without their link, and Node.js installed with nvm. Each check writes one section of the
-display into `/run/login-warnings`, always with the time it ran, and where something is to do,
-the command that does it: green when all is well, orange when something needs attention, red
-when it is urgent, such as a security fix that is not installed or not yet running.
+volumes without their link, Node.js installed with nvm, and systemd units that have failed. Each
+check writes one section of the display into `/run/login-warnings`, always with the time it ran
+(`failed-units` asks systemd each time the display is shown instead), and where something is to
+do, the command that does it: green when all is well, orange when something needs attention, red
+when it is urgent, such as a security fix that is not installed or not yet running, or a unit
+that has failed.
 
 ```
------ login-warnings v8.2.0 --------------------------------------------
+----- login-warnings v9.0.0 --------------------------------------------
 Package updates: none
-  lists from 2026-12-12 20:53:04 +01:00 (0 min ago)
-  checked 2026-12-12 20:53:06 +01:00 (after apt update)
+  lists from 2026-12-15 02:35:51 +01:00 (0 min ago)
+  checked 2026-12-15 02:35:52 +01:00 (after apt update)
   check again: apt-updates-check
 
-Node.js (nvm): up to date
-  /root/.nvm: Node.js 26 (LTS Lithium, supported until 2029-04-30)
-    v26.15.0 installed, the newest
-    v26.15.0 in use by: pm2-root.service
-  release list from 2026-12-12 18:48:08 +01:00 (nodejs.org)
-  checked 2026-12-12 20:53:08 +01:00 (after apt update)
-  check again: nvm-node-check
+Failed units: none
+  none of 292 loaded units has failed
+  checked 2026-12-15 02:38:55 +01:00 (live, every time this is shown)
+  check again: failed-units-check
 
 Restart needed: none
-  no program of 109 processes uses a replaced file
-  checked 2026-12-12 20:53:08 +01:00 (after apt update)
+  no program of 139 processes uses a replaced file
+  checked 2026-12-15 02:35:55 +01:00 (after apt update)
   check again: restart-check
 
 SSH password login: OFF
   sshd offers: publickey
-  checked 2026-12-12 20:53:08 +01:00 (after apt update)
+  checked 2026-12-15 02:35:55 +01:00 (after apt update)
   check again: ssh-password-check
 
------ latest release checked 2026-12-12 20:53:09 +01:00 ----------------
+----- latest release checked 2026-12-15 02:35:55 +01:00 ----------------
 ```
 
 Each server shows only the checks that fit it (see [Choosing the checks](#choosing-the-checks)):
-this one has no PostgreSQL and no ZFS volumes.
+this one has no PostgreSQL, no ZFS volumes and no Node.js from nvm.
 
 Every line stays below 80 columns, so nothing wraps in a normal terminal window.
 
-Six checks:
+Seven checks:
 
 | Check | Reports |
 | --- | --- |
@@ -51,6 +50,7 @@ Six checks:
 | `restart` | Programs that still use files an update has replaced, usually libraries: the services with a `systemctl try-restart` command for exactly those, systemd itself, logged-in users and Proxmox VE VMs; a newer kernel that only a reboot starts, and a boot loader set to an older kernel than the newest; whether the reboot flag (`/run/reboot-required`) is right, with a command that clears a wrong one; kernel packages installed in a container, which never boots them; red when one of the files or the kernel came with a security update. |
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
 | `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
+| `failed-units` | systemd units in the state "failed", each with when and why it failed and what starts it (for a timer, its next run), with the commands that show why, start it again and clear the state. Asked each time the display is shown, not at boot, dpkg or apt update. |
 
 ## How it works
 
@@ -70,6 +70,7 @@ Six checks:
 | `/usr/local/sbin/restart-check` | The `restart` check; writes `/run/login-warnings/restart`. With `--clear-reboot-flag` it removes a reboot flag that it finds wrong. |
 | `/usr/local/sbin/zvol-links-check` | The `zvol-links` check; writes `/run/login-warnings/zvol-links`. With `--repair`, the repair the unit above runs at boot. |
 | `/usr/local/sbin/nvm-node-check` | The `nvm-node` check; writes `/run/login-warnings/nvm-node`. |
+| `/usr/local/sbin/failed-units-check` | The `failed-units` check; writes no file: `login-warnings show` runs it each time it shows the display. |
 | `/var/cache/login-warnings` | Node.js's release list and release schedule, downloaded by `nvm-node-check`; can be deleted at any time. |
 | `/var/lib/login-warnings` | When the last apt update started and when it last reached a repository, and a marker while an apt update has not reached one; the latest release and when it was checked; the last zvol link repair that did something (`zvol-links-repair`); the Docker containers the last `pg-collation` check reached (`pg-collation-containers`), which the check at boot waits for. |
 
@@ -77,7 +78,8 @@ Nothing is ever silent: an empty login would look exactly like an all-clear. Eve
 names date, time and trigger of its check (at boot, after a package change, after apt update,
 by hand) and how to repeat it. A check that fails shows `CHECK FAILED` in orange and its last
 successful result below. An enabled check without any result shows `NO RESULT` with the boot
-time.
+time. `failed-units`, which runs while the display is shown, shows `CHECK FAILED` with the reason
+when it does not finish within 10 seconds or prints nothing, and the display goes on.
 `/run` is emptied at reboot, and the run at boot writes the results again.
 
 The warnings come from the login shell and not from the login message (motd): sshd shows the
@@ -86,8 +88,8 @@ windows on the same connection.
 
 ## Choosing the checks
 
-`install.sh` switches on `apt-updates` and `restart`, `ssh-password` if an SSH server (`sshd`)
-is installed, `pg-collation` if PostgreSQL is installed locally (from the Debian or PGDG packages, or
+`install.sh` switches on `apt-updates` and `restart`, `failed-units` if systemd is the init
+system (`/run/systemd/system` exists), `ssh-password` if an SSH server (`sshd`) is installed, `pg-collation` if PostgreSQL is installed locally (from the Debian or PGDG packages, or
 bundled with the GitLab Linux package) or runs in a Docker container, `zvol-links` if ZFS has
 volumes (`zfs list -t volume`), and `nvm-node` if nvm has installed a Node.js
 (`<home>/.nvm/versions/node`, or a running node of nvm).
@@ -115,6 +117,7 @@ ssh-password-check
 restart-check
 zvol-links-check
 nvm-node-check
+failed-units-check
 ```
 
 ## apt-updates: package updates
@@ -781,6 +784,59 @@ Processes in containers are only counted; their own login-warnings sees them.
 The section shows the state when the check last ran. After `nvm install`, and after moving a
 program to another version, run `nvm-node-check`.
 
+## failed-units: units that failed
+
+systemd marks a unit as failed when its program exits with an error, is killed by a signal, does
+not finish in time, or fails too often in a row (`start-limit-hit`); mount, swap, socket, timer
+and the other kinds of unit can fail as well. The state stays until the unit starts again
+successfully (by hand, by its timer, or as a dependency), until `systemctl reset-failed` clears
+it, or until the next boot. Nothing reports it by itself: a job that a timer starts at night
+fails without anyone seeing it, and `systemctl --failed` shows it only to whoever asks.
+
+The check lists every unit of the system manager whose state is `failed`, from
+`systemctl list-units --all`, and asks `systemctl show` for each one when it failed (the time of
+its last change of state), why (its result, with the exit status or the signal), and what starts
+it; for a timer, `systemctl list-timers` gives the next run. A timer job that failed:
+
+```
+Failed units: 1
+  nightly-report.service
+    failed 2026-12-15 02:36:43 +01:00: exit status 2
+    started by nightly-report.timer, next run 2026-12-15 03:00:00 +01:00
+    see why:
+      journalctl -u nightly-report.service -b -e
+    start it again:
+      systemctl start nightly-report.service
+    or clear the state without starting it:
+      systemctl reset-failed nightly-report.service
+  checked 2026-12-15 02:36:44 +01:00 (live, every time this is shown)
+  check again: failed-units-check
+```
+
+`journalctl -u <unit> -b -e` opens the unit's journal of this boot at its end, where the failure
+is. A unit name with systemd's escapes (`dev-disk-by\x2duuid-...`) is put in single quotes, and
+one that starts with a dash (`-.mount`) gets `--` before it, so that the commands can be copied
+as they are. A unit whose unit file is gone, that is masked or whose unit file has an error
+cannot start, so it gets only `systemctl reset-failed`. The units of users' own managers
+(`systemctl --user`) are not listed.
+
+### Asked each time the display is shown
+
+Unlike the other checks, `failed-units` writes no file and does not run at boot, after dpkg or
+after apt update: a unit can fail at any time, and a result from the last of those runs would
+show an all-clear that is no longer true. `login-warnings show` runs it each time it shows the
+display, as the user who logs in. It asks systemd, which takes a few milliseconds and needs no
+root; systemd gets 3 seconds for each question, the check 10 seconds in all, and then the display
+shows `failed-units: CHECK FAILED` with the reason and goes on.
+
+| State | Section |
+| --- | --- |
+| no unit has failed | `Failed units: none` and how many units are loaded (green) |
+| units have failed | `Failed units: <count>`, each with when and why, what starts it, and the `journalctl`, `systemctl start` and `systemctl reset-failed` commands (red) |
+| a failed unit whose unit file is gone, masked or has an error | no `systemctl start`, only `systemctl reset-failed` (red) |
+| systemd is not the init system (no `/run/systemd/system`) | `Failed units: NOTHING CHECKED` (orange) |
+| `systemctl list-units` fails, does not answer within 3 seconds, or lists no unit at all | `Failed units: CHECK FAILED` with the reason (orange); exit status 1 |
+
 ## Requirements
 
 - Debian or a derivative with systemd, dpkg and apt
@@ -868,7 +924,7 @@ rm -f /etc/systemd/system/login-warnings.service /etc/systemd/system/login-warni
       /etc/profile.d/login-warnings.sh /usr/local/sbin/login-warnings \
       /usr/local/sbin/apt-updates-check /usr/local/sbin/ssh-password-check \
       /usr/local/sbin/restart-check /usr/local/sbin/zvol-links-check \
-      /usr/local/sbin/nvm-node-check \
+      /usr/local/sbin/nvm-node-check /usr/local/sbin/failed-units-check \
       /usr/local/sbin/pg-collation-check /usr/local/sbin/pg-collation-fix
 rm -rf /etc/login-warnings.d /run/login-warnings /var/lib/login-warnings /var/cache/login-warnings \
        /usr/local/src/login-warnings
@@ -886,6 +942,12 @@ any helper files as `/run/login-warnings/.<check>.*`. The result is one section:
 `<Title>: <STATE>`, the details indented by two spaces, every line below 80 columns, one colour
 for the whole section, and always the time of the check. `login-warnings enable <check>`
 registers it.
+
+A check whose result can change at any time without a package change, like `failed-units`, can
+be a live check instead: it takes no options, writes nothing, prints its section to standard
+output, works without root and answers within a few seconds. Its name goes into `LIVE_CHECKS` in
+`login-warnings`, which then runs it in `show` and leaves it out of the runs at boot, after dpkg
+and after apt update.
 
 ## Development
 

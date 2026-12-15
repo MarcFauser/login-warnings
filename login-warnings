@@ -14,6 +14,10 @@
 # (/etc/apt/apt.conf.d/80login-warnings). If a check fails or cannot be run, the exit status
 # is 1.
 #
+# A live check (LIVE_CHECKS, so far failed-units) is the exception: what it reports can change
+# at any time, so it writes no file and does not run at those times. "show" runs it instead,
+# as the user who logs in, and puts what it prints into the display; it takes no options.
+#
 # After an apt update and when run by hand, it also asks GitHub which release is the latest
 # (the redirect of /releases/latest, nothing is downloaded) and keeps the answer in
 # /var/lib/login-warnings/latest-release. The display then names a newer release, and its
@@ -31,10 +35,14 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 
 # Version of the whole repository; it must match the newest section in CHANGELOG.md.
-VERSION="8.2.1"
+VERSION="9.0.0"
 
 CONF=/etc/login-warnings.d
 DIR=/run/login-warnings
+# Checks that run each time the display is shown instead of writing a file, separated by spaces.
+LIVE_CHECKS="failed-units"
+# Seconds a live check gets before the display goes on without it.
+LIVE_WAIT=10
 # The archive of the newest GitHub release; the README installs from the same address.
 RELEASE_URL=https://github.com/MarcFauser/login-warnings/releases/latest/download/login-warnings.tar.gz
 # Redirects to .../releases/tag/v<version> of the newest release.
@@ -142,9 +150,57 @@ check_release()
     mv -f "$LATEST.tmp.$$" "$LATEST"
 }
 
+is_live()
+{
+    case " $LIVE_CHECKS " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+# Runs the live check $1 and prints its section. A check that does not finish within LIVE_WAIT
+# seconds or prints nothing gets a CHECK FAILED section here, so the display never hangs and
+# never leaves the check out without saying so.
+live_section()
+{
+    l_orange=$(printf '\033[38;5;208m')
+    l_reset=$(printf '\033[0m')
+    l_cmd=$(head -n 1 "$CONF/$1")
+    l_out=""
+    case $l_cmd in
+        '' | *[!A-Za-z0-9._-]*)
+            l_reason="$CONF/$1: the first line is not a command name"
+            ;;
+        *)
+            if ! command -v "$l_cmd" >/dev/null 2>&1
+            then
+                l_reason="command $l_cmd not found"
+            else
+                l_out=$(timeout "$LIVE_WAIT" "$l_cmd" 2>/dev/null)
+                l_rc=$?
+                if [ "$l_rc" -eq 124 ]
+                then
+                    l_out=""
+                    l_reason="$l_cmd did not finish within $LIVE_WAIT seconds"
+                else
+                    l_reason="$l_cmd printed nothing (exit status $l_rc)"
+                fi
+            fi
+            ;;
+    esac
+    if [ -n "$l_out" ]
+    then
+        printf '%s\n' "$l_out"
+    else
+        printf '%s%s: CHECK FAILED\n  %s\n  checked %s (live, every time this is shown)%s\n' \
+            "$l_orange" "$1" "$l_reason" "$(date '+%Y-%m-%d %H:%M:%S %:z')" "$l_reset"
+    fi
+}
+
 # One section per enabled check inside a frame, separated by empty lines. Each check writes
-# its own section; a check without a result gets one here. A newer release gets a section of
-# its own, and the closing line says when the latest release was checked.
+# its own section; a check without a result gets one here. A live check runs now. A newer
+# release gets a section of its own, and the closing line says when the latest release was
+# checked.
 show()
 {
     names=$(enabled)
@@ -176,7 +232,10 @@ show()
             echo
         fi
         first=0
-        if [ -f "$DIR/$name" ] && [ -s "$DIR/$name" ]
+        if is_live "$name"
+        then
+            live_section "$name"
+        elif [ -f "$DIR/$name" ] && [ -s "$DIR/$name" ]
         then
             cat "$DIR/$name"
         else
@@ -199,9 +258,14 @@ show()
     fi
 }
 
-# Runs one enabled check quietly; returns 1 if it cannot be run or fails.
+# Runs one enabled check quietly; returns 1 if it cannot be run or fails. A live check runs only
+# when the display is shown.
 run_one()
 {
+    if is_live "$1"
+    then
+        return 0
+    fi
     cmd=$(head -n 1 "$CONF/$1")
     case $cmd in
         '' | *[!A-Za-z0-9._-]*)
@@ -279,6 +343,11 @@ enable()
     fi
     trigger=manual
     status=0
+    if is_live "$1"
+    then
+        live_section "$1"
+        exit 0
+    fi
     run_one "$1" || status=1
     cat "$DIR/$1" 2>/dev/null
     exit $status
