@@ -11,6 +11,7 @@
 #   /usr/local/sbin/zvol-links-check             writes /run/login-warnings/zvol-links; --repair at boot
 #   /usr/local/sbin/nvm-node-check               writes /run/login-warnings/nvm-node
 #   /usr/local/sbin/failed-units-check           prints the failed-units section each time the display is shown
+#   /usr/local/sbin/firmware-updates-check       writes /run/login-warnings/firmware-updates
 #   /etc/systemd/system/login-warnings.service   runs the checks after every boot
 #   /etc/systemd/system/login-warnings-zvol-repair.service
 #                                                repairs missing zvol links at boot (where ZFS is installed)
@@ -24,8 +25,8 @@
 # Registers apt-updates and restart, failed-units where systemd is the init system,
 # ssh-password if an SSH server (sshd) is installed, pg-collation if PostgreSQL is installed
 # locally (Debian/PGDG packages, or the PostgreSQL bundled with the GitLab Linux package) or
-# runs in a Docker container, zvol-links where ZFS has volumes, and nvm-node where nvm has
-# installed a Node.js. A check that was
+# runs in a Docker container, zvol-links where ZFS has volumes, nvm-node where nvm has
+# installed a Node.js, and firmware-updates where fwupd is installed. A check that was
 # switched off (login-warnings disable) stays off. Run as root from the unpacked release
 # archive (/usr/local/src/login-warnings) or a checkout of this repository. Safe to run again;
 # existing files are overwritten, which is also how updates are applied (login-warnings update
@@ -41,7 +42,7 @@ then
 fi
 
 for file in login-warnings apt-updates-check ssh-password-check pg-collation-check pg-collation-fix \
-    restart-check zvol-links-check nvm-node-check failed-units-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
+    restart-check zvol-links-check nvm-node-check failed-units-check firmware-updates-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
 do
     if [ ! -f "$src/$file" ]
     then
@@ -97,6 +98,7 @@ install -m 0755 -o root -g root "$src/restart-check" /usr/local/sbin/restart-che
 install -m 0755 -o root -g root "$src/zvol-links-check" /usr/local/sbin/zvol-links-check
 install -m 0755 -o root -g root "$src/nvm-node-check" /usr/local/sbin/nvm-node-check
 install -m 0755 -o root -g root "$src/failed-units-check" /usr/local/sbin/failed-units-check
+install -m 0755 -o root -g root "$src/firmware-updates-check" /usr/local/sbin/firmware-updates-check
 install -m 0644 -o root -g root "$src/login-warnings.service" /etc/systemd/system/login-warnings.service
 install -m 0644 -o root -g root "$src/login-warnings-zvol-repair.service" /etc/systemd/system/login-warnings-zvol-repair.service
 install -m 0644 -o root -g root "$src/dpkg-login-warnings.cfg" /etc/dpkg/dpkg.cfg.d/login-warnings
@@ -201,6 +203,12 @@ then
 else
     echo "  nvm-node: not registered, no Node.js installed with nvm (<home>/.nvm/versions/node)"
 fi
+if command -v fwupdmgr >/dev/null 2>&1
+then
+    register firmware-updates
+else
+    echo "  firmware-updates: not registered, fwupd is not installed (fwupdmgr)"
+fi
 
 systemctl daemon-reload
 systemctl enable --quiet login-warnings.service
@@ -223,6 +231,7 @@ echo "  /usr/local/sbin/restart-check"
 echo "  /usr/local/sbin/zvol-links-check"
 echo "  /usr/local/sbin/nvm-node-check"
 echo "  /usr/local/sbin/failed-units-check"
+echo "  /usr/local/sbin/firmware-updates-check"
 echo "  /etc/systemd/system/login-warnings.service (enabled)"
 if [ "$zfs" -eq 1 ]
 then

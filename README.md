@@ -3,7 +3,8 @@
 Warnings that every interactive login shell on a Debian server shows, in every terminal
 window: package updates and leftovers, programs and a kernel that only a restart brings up to
 date, password logins over SSH, PostgreSQL databases with an outdated collation version, ZFS
-volumes without their link, Node.js installed with nvm, and systemd units that have failed. Each
+volumes without their link, Node.js installed with nvm, systemd units that have failed, and
+firmware updates that fwupd knows of. Each
 check writes one section of the display into `/run/login-warnings`, always with the time it ran
 (`failed-units` asks systemd each time the display is shown instead), and where something is to
 do, the command that does it: green when all is well, orange when something needs attention, red
@@ -36,11 +37,11 @@ SSH password login: OFF
 ```
 
 Each server shows only the checks that fit it (see [Choosing the checks](#choosing-the-checks)):
-this one has no PostgreSQL, no ZFS volumes and no Node.js from nvm.
+this one has no PostgreSQL, no ZFS volumes, no Node.js from nvm and no fwupd.
 
 Every line stays below 80 columns, so nothing wraps in a normal terminal window.
 
-Seven checks:
+Eight checks:
 
 | Check | Reports |
 | --- | --- |
@@ -51,6 +52,7 @@ Seven checks:
 | `zvol-links` | ZFS volumes that have no link in `/dev/zvol`, so that a Proxmox VE VM using one does not start, with the commands that bring the link back; what the repair at boot re-triggered. |
 | `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
 | `failed-units` | systemd units in the state "failed", each with when and why it failed and what starts it (for a timer, its next run), with the commands that show why, start it again and clear the state. Asked each time the display is shown, not at boot, dpkg or apt update. |
+| `firmware-updates` | Firmware updates that fwupd knows of, also those fwupd cannot install right now (with its reason): the installed and the newest version, the release date, the CVEs fixed in between, and the `fwupdmgr update` command; red when a release fixes a CVE. |
 
 ## How it works
 
@@ -71,6 +73,7 @@ Seven checks:
 | `/usr/local/sbin/zvol-links-check` | The `zvol-links` check; writes `/run/login-warnings/zvol-links`. With `--repair`, the repair the unit above runs at boot. |
 | `/usr/local/sbin/nvm-node-check` | The `nvm-node` check; writes `/run/login-warnings/nvm-node`. |
 | `/usr/local/sbin/failed-units-check` | The `failed-units` check; writes no file: `login-warnings show` runs it each time it shows the display. |
+| `/usr/local/sbin/firmware-updates-check` | The `firmware-updates` check; writes `/run/login-warnings/firmware-updates`. |
 | `/var/cache/login-warnings` | Node.js's release list and release schedule, downloaded by `nvm-node-check`; can be deleted at any time. |
 | `/var/lib/login-warnings` | When the last apt update started and when it last reached a repository, and a marker while an apt update has not reached one; the latest release and when it was checked; the last zvol link repair that did something (`zvol-links-repair`); the Docker containers the last `pg-collation` check reached (`pg-collation-containers`), which the check at boot waits for. |
 
@@ -91,8 +94,9 @@ windows on the same connection.
 `install.sh` switches on `apt-updates` and `restart`, `failed-units` if systemd is the init
 system (`/run/systemd/system` exists), `ssh-password` if an SSH server (`sshd`) is installed, `pg-collation` if PostgreSQL is installed locally (from the Debian or PGDG packages, or
 bundled with the GitLab Linux package) or runs in a Docker container, `zvol-links` if ZFS has
-volumes (`zfs list -t volume`), and `nvm-node` if nvm has installed a Node.js
-(`<home>/.nvm/versions/node`, or a running node of nvm).
+volumes (`zfs list -t volume`), `nvm-node` if nvm has installed a Node.js
+(`<home>/.nvm/versions/node`, or a running node of nvm), and `firmware-updates` if fwupd is
+installed (`fwupdmgr`).
 A check you switch off stays off when you install an update.
 
 ```bash
@@ -118,6 +122,7 @@ restart-check
 zvol-links-check
 nvm-node-check
 failed-units-check
+firmware-updates-check
 ```
 
 ## apt-updates: package updates
@@ -837,6 +842,41 @@ shows `failed-units: CHECK FAILED` with the reason and goes on.
 | systemd is not the init system (no `/run/systemd/system`) | `Failed units: NOTHING CHECKED` (orange) |
 | `systemctl list-units` fails, does not answer within 3 seconds, or lists no unit at all | `Failed units: CHECK FAILED` with the reason (orange); exit status 1 |
 
+## firmware-updates: firmware from fwupd
+
+fwupd updates the firmware of devices (system firmware, disks, the UEFI Secure Boot databases and
+more) from the Linux Vendor Firmware Service (LVFS). Its `fwupd-refresh.timer` downloads the
+firmware list every hour, but nothing installs firmware by itself, and fwupd's own login message
+(`/etc/update-motd.d/85-fwupd`) counts only the updates it can install right now. An update it
+cannot install shows nothing there: a Secure Boot dbx update, for one, while fwupd finds no EFI
+system partition, which is the normal state on a Proxmox VE host whose `proxmox-boot-tool` keeps
+the partitions unmounted.
+
+The check asks the running fwupd (`fwupdmgr get-updates --json`, without downloading anything)
+and lists every device for which the firmware list has a newer release: the installed and the
+newest version, when the newest was released, how many releases lie in between, and the CVEs that
+any of them fixes, since installing the newest brings them all. Then either the command, with
+"needs a reboot" where fwupd says so, or fwupd's reason why it cannot install it (for a missing
+EFI system partition, the page fwupd itself names).
+
+fwupd answers in JSON. The check reads it with a JSON reader written in awk, so that it needs
+nothing beyond what every Debian has; Perl's `JSON::PP`, `python3` and `jq` are not always there.
+In the tests, `JSON::PP` reads the same answers and must give the same result.
+
+| State | Section |
+| --- | --- |
+| nothing newer for any device | `Firmware updates: none` and how many devices fwupd could update (green) |
+| updates, none of them fixing a CVE | `Firmware updates: <count> (0 security)`, each device with its versions and `fwupdmgr update <device id>` (orange) |
+| a pending release fixes a CVE | `Firmware updates: <count> (<n> security)` and `fixes CVE-...` (red) |
+| fwupd cannot install an update | `fwupd cannot install it:` and its reason instead of the command (color as above) |
+| the firmware list is older than two days | an extra line with the state of `fwupd-refresh.timer` and `fwupdmgr refresh` (orange, also under `none`) |
+| fwupd has no firmware list, or no remote that downloads one is enabled | `Firmware updates: NOTHING CHECKED` (orange) |
+| fwupd does not answer within 60 seconds, fails, or its answer is not JSON | `Firmware updates: CHECK FAILED` with the reason, then the last successful result (orange); exit status 1 |
+
+The section shows the state when the check last ran: at boot, after dpkg and after apt update.
+A new release on the LVFS appears after fwupd's next refresh and the next of those runs. After
+installing firmware (and the reboot it needs), run `firmware-updates-check`.
+
 ## Requirements
 
 - Debian or a derivative with systemd, dpkg and apt
@@ -847,6 +887,8 @@ shows `failed-units: CHECK FAILED` with the reason and goes on.
   check uses)
 - for `zvol-links`: OpenZFS (`zfsutils-linux`, which brings the `zvol_id` the check uses)
 - for `nvm-node`: access to `nodejs.org` and `raw.githubusercontent.com` over HTTPS
+- for `firmware-updates`: fwupd (`fwupd`), with its `fwupd-refresh.timer` downloading the firmware
+  list
 
 ## Installation
 
@@ -925,6 +967,7 @@ rm -f /etc/systemd/system/login-warnings.service /etc/systemd/system/login-warni
       /usr/local/sbin/apt-updates-check /usr/local/sbin/ssh-password-check \
       /usr/local/sbin/restart-check /usr/local/sbin/zvol-links-check \
       /usr/local/sbin/nvm-node-check /usr/local/sbin/failed-units-check \
+      /usr/local/sbin/firmware-updates-check \
       /usr/local/sbin/pg-collation-check /usr/local/sbin/pg-collation-fix
 rm -rf /etc/login-warnings.d /run/login-warnings /var/lib/login-warnings /var/cache/login-warnings \
        /usr/local/src/login-warnings

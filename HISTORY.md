@@ -1156,3 +1156,47 @@ units, none failed, the check in 24 ms and the whole display as `nobody` in 32 m
 the other checks untouched; the display at the top of the README is that run.
 
 Version 9.0.0: a new check.
+
+## 2026-12-17 - 10.0.0: firmware updates from fwupd
+
+The user asked whether fwupd ran on the servers and showed missing firmware at login. It is
+installed on a few Proxmox hosts, refreshes its firmware list hourly, installs nothing by itself,
+and has a login message of its own. On one host that message was an empty file although
+`fwupdmgr get-updates` listed a Secure Boot dbx update, 20230501 to 20260707: fwupd counts only
+updates it can install right now, and this one it could not ("Not updatable as UEFI ESP partition
+not detected"; `proxmox-boot-tool` keeps the EFI system partitions unmounted). The user wanted to
+see it at login before deciding how to install it, so the check was built and tried on that host
+first.
+
+Measured there and on a second host before writing it: `fwupdmgr get-updates --json` took 25 to
+32 ms while fwupd ran, gave the same answer to `nobody` as to root, printed nothing on stderr (the
+plain output adds a warning about the partition), and exited with 0 also when nothing was newer.
+The JSON lists every release newer than the installed one, newest first; the dbx update carried
+five, four of them with CVEs, the newest with none. So the CVEs are collected over all of them.
+
+Two choices were the user's. The check runs at boot, after dpkg and after apt update, like
+`apt-updates`, not at login like `failed-units`: fwupd itself refreshes only hourly, so a login
+would gain little, and after a boot the first login would have to start fwupd, which was not
+measured. And red when a pending release fixes a CVE, orange otherwise, as for package updates.
+
+The first version read the JSON with Perl's `JSON::PP`, present on both hosts. The user asked what
+happens where Perl is missing, and it is missing more often than it seemed: the WSL instance the
+tests run in, a minimal Debian 13, has `perl-base` but not `JSON::PP`. The check would have shown
+only `CHECK FAILED`. Taking `JSON::PP` where it exists and falling back to something simpler would
+have meant two readers, and on Proxmox the fallback would practically never run, so an error in it
+would show only on a host without Perl. Instead the check reads JSON with a small reader in awk,
+always, and the tests use `JSON::PP` as the reference: for every fixture and a set of edge cases
+(escapes, `\u` sequences into UTF-8, CRLF and tabs, nesting, empty objects and arrays) both must
+give the same lines, and 21 kinds of broken input must be refused by both. `perl` was installed in
+the WSL instance for that. The comparison made the reader stricter where it had been lenient: it
+had turned a raw control character inside a string into a space, which `JSON::PP` refuses, and
+now refuses it too.
+
+Tested with 22 states of the check against a fake `fwupdmgr` fed with the two hosts' answers (the
+dbx update fwupd cannot install, nothing newer, an update it can install, one with a CVE and a
+reboot next to one without, an old list, no list, no enabled remote, no fwupd, a failure after a
+good run, a hang, broken and incomplete answers, exit status 2, UTF-8 and `\u` escapes in names,
+a long name) and 11 inputs and 21 broken ones for the reader. 23 copies with one mistake each fail
+there; three of them first went through and showed two missing cases and the lenient spot above.
+
+Version 10.0.0: a new check.

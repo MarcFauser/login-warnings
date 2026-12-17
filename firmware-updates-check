@@ -1,0 +1,469 @@
+#!/bin/sh
+# firmware-updates-check
+#
+# Reports the firmware updates fwupd knows of and writes the result to
+# /run/login-warnings/firmware-updates; login-warnings shows that file in every interactive login
+# shell, as one section of its display. For each device with a newer firmware: the installed and
+# the newest version, when it was released, the security fixes (CVEs) of every release in between,
+# and either the command that installs it or fwupd's reason why it cannot. Red when one of the
+# releases fixes a CVE, orange for other updates and for a firmware list that is not being
+# refreshed, green when nothing is newer. A failed check shows CHECK FAILED in orange with the last
+# successful result (kept in /run/login-warnings/.firmware-updates.last).
+#
+# fwupd downloads its firmware list (LVFS metadata) itself, hourly through fwupd-refresh.timer, and
+# never installs firmware by itself. Its own login message counts only updates it can install
+# right now, so an update it cannot install (a UEFI dbx update while the EFI system partition is
+# not mounted, as with proxmox-boot-tool) shows nothing there; here it is listed with fwupd's
+# reason. The check asks the running fwupd (fwupdmgr --json) and downloads nothing.
+#
+# fwupd answers in JSON. The check reads it with a small JSON reader in awk, so that it needs
+# nothing beyond what every Debian has (Perl's JSON::PP, python3 and jq are not always there).
+#
+# Runs after every boot, dpkg run and apt update (login-warnings). Run it by hand at any time, as
+# root, for instance after installing firmware.
+#
+# Usage: firmware-updates-check [--quiet] [--trigger boot|dpkg|apt|manual]
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+
+DIR=/run/login-warnings
+FILE=$DIR/firmware-updates
+# Hidden from the login display: the last successful result.
+LAST=$DIR/.firmware-updates.last
+# fwupd keeps each downloaded firmware list here, in a directory named after its remote.
+METADATA=/var/lib/fwupd/metadata
+# Seconds: fwupd-refresh.timer refreshes hourly, so a list older than two days is not refreshed.
+LIST_MAX_AGE=172800
+# Seconds fwupd gets to answer; at boot the first question starts it.
+WAIT=60
+
+usage()
+{
+    echo "Usage: firmware-updates-check [--quiet] [--trigger boot|dpkg|apt|manual]" >&2
+    exit 2
+}
+
+quiet=0
+trigger=manual
+while [ $# -gt 0 ]
+do
+    case $1 in
+        --quiet) quiet=1 ;;
+        --trigger) shift; trigger=${1:-} ;;
+        *) usage ;;
+    esac
+    shift
+done
+
+case $trigger in
+    boot) checked_by="at boot" ;;
+    dpkg) checked_by="after a package change" ;;
+    apt) checked_by="after apt update" ;;
+    manual) checked_by="by hand" ;;
+    *) usage ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]
+then
+    echo "Please run as root." >&2
+    exit 1
+fi
+
+mkdir -p -m 0755 "$DIR"
+checked_at=$(date '+%Y-%m-%d %H:%M:%S %:z')
+
+# Red (index 196 of the 256-color palette) for an update that fixes a CVE, orange (index 208) for
+# other updates and problems, green for the all-clear.
+red=$(printf '\033[38;5;196m')
+orange=$(printf '\033[38;5;208m')
+green=$(printf '\033[32m')
+reset=$(printf '\033[0m')
+
+# Writes stdin next to the target and renames it, so a login never shows a half-written file.
+publish()
+{
+    cat > "$1.tmp.$$"
+    chmod 0644 "$1.tmp.$$"
+    mv -f "$1.tmp.$$" "$1"
+}
+
+# Text wrapped at word boundaries and indented by the given prefix, so that every line stays below
+# 80 columns, also in the last successful result that a failed check repeats with four more
+# columns of indentation.
+wrap()
+{
+    fold -s -w $((75 - ${#1})) | sed 's/ *$//' | sed "s/^/$1/"
+}
+
+show()
+{
+    if [ "$quiet" -eq 0 ]
+    then
+        cat "$FILE"
+    fi
+}
+
+footer="  checked $checked_at ($checked_by)
+  check again: firmware-updates-check"
+
+# Writes CHECK FAILED with the reason (already indented) and the last successful result.
+fail()
+{
+    if [ -s "$LAST" ]
+    then
+        last="  last successful check:
+$(sed 's/^/    /' "$LAST")"
+    else
+        last="  no successful check since boot"
+    fi
+    printf '%sFirmware updates: CHECK FAILED\n%s\n%s\n%s%s\n' \
+        "$orange" "$1" "$footer" "$last" "$reset" | publish "$FILE"
+    echo "firmware-updates-check: $(printf '%s\n' "$1" | sed -n 1p | sed 's/^ *//')" >&2
+    show
+    exit 1
+}
+
+# Said instead of an all-clear over nothing.
+nothing_checked()
+{
+    printf '%sFirmware updates: NOTHING CHECKED\n%s\n%s%s\n' "$orange" "$1" "$footer" "$reset" | publish "$FILE"
+    publish "$LAST" < "$FILE"
+    show
+    exit 0
+}
+
+if ! command -v fwupdmgr >/dev/null 2>&1
+then
+    nothing_checked "  fwupd is not installed (fwupdmgr, package fwupd)
+  switch the check off: login-warnings disable firmware-updates"
+fi
+# Asks fwupd; $1 is the fwupdmgr command. Sets "answer"; ends the check on a failure.
+ask()
+{
+    answer=$(timeout "$WAIT" fwupdmgr "$@" --json 2>"$DIR/.firmware-updates.err")
+    a_rc=$?
+    a_err=$(sed 's/\x1b\[[0-9;]*m//g' "$DIR/.firmware-updates.err" | grep . | sed -n 1p)
+    rm -f "$DIR/.firmware-updates.err"
+    if [ "$a_rc" -eq 124 ]
+    then
+        fail "  fwupd did not answer within $WAIT seconds (fwupdmgr $1)"
+    fi
+    # fwupd's exit status 2 means "nothing to do"; its answer is still JSON.
+    if [ "$a_rc" -ne 0 ] && [ "$a_rc" -ne 2 ]
+    then
+        fail "$(printf 'fwupdmgr %s failed (exit status %s): %s\n' "$1" "$a_rc" "${a_err:-no message}" | wrap '  ')"
+    fi
+}
+
+# Reads one JSON object on stdin and prints one line per value: its path (the keys and array
+# indexes, joined by "/"), a tab, and the value; "{" or "[" for an object or an array, so that an
+# empty one is seen as well. Strings are unescaped (\uXXXX into UTF-8); escaped tabs, line breaks
+# and other control characters become spaces, so a value stays on its line. Anything that is not
+# JSON, also a raw control character in a string, ends it with the reason on stderr and exit
+# status 3. LC_ALL=C: awk works on bytes, and UTF-8 passes through unchanged.
+flatten()
+{
+    LC_ALL=C awk '
+        function fail(m) { printf "not valid JSON: %s at byte %d\n", m, p > "/dev/stderr"; exit 3 }
+        function path(   i, r) { r = key[1]; for (i = 2; i <= d; i++) r = r "/" key[i]; return r }
+        function hexval(h,   i, x, v) {
+            if (length(h) != 4) return -1
+            v = 0
+            for (i = 1; i <= 4; i++) {
+                x = index("0123456789abcdef", tolower(substr(h, i, 1)))
+                if (x == 0) return -1
+                v = v * 16 + x - 1
+            }
+            return v
+        }
+        function utf8(c) {
+            if (c < 32) return " "
+            if (c < 128) return sprintf("%c", c)
+            if (c < 2048) return sprintf("%c%c", 192 + int(c / 64), 128 + c % 64)
+            # A surrogate half on its own is not a character; pairs are not combined here.
+            if (c >= 55296 && c <= 57343) return "?"
+            return sprintf("%c%c%c", 224 + int(c / 4096), 128 + int(c / 64) % 64, 128 + c % 64)
+        }
+        # The string that starts at p; leaves p behind its closing quote.
+        function str(   r, c, v) {
+            p++
+            r = ""
+            while (p <= n) {
+                c = substr(s, p, 1)
+                if (c == "\"") { p++; return r }
+                if (c == "\\") {
+                    c = substr(s, p + 1, 1)
+                    if (c == "u") {
+                        v = hexval(substr(s, p + 2, 4))
+                        if (v < 0) fail("a bad \\u escape")
+                        r = r utf8(v)
+                        p += 6
+                        continue
+                    }
+                    if (c == "\"" || c == "\\" || c == "/") r = r c
+                    else if (c != "" && index("bfnrt", c) > 0) r = r " "
+                    else fail("a bad escape")
+                    p += 2
+                    continue
+                }
+                if (c < " ") fail("a control character in a string")
+                r = r c
+                p++
+            }
+            fail("a string without its end")
+        }
+        { s = s $0 "\n" }
+        END {
+            n = length(s); p = 1; d = 0; state = "value"; done = 0
+            while (p <= n) {
+                c = substr(s, p, 1)
+                if (c == " " || c == "\t" || c == "\n" || c == "\r") { p++; continue }
+                if (done) fail("text after the end")
+                if (state == "close") {
+                    p++
+                    d--
+                    if (d == 0) done = 1
+                    state = "after"
+                    continue
+                }
+                if (state == "key") {
+                    if (c == "}" && !elems[d]) { state = "close"; continue }
+                    if (c != "\"") fail("no key where one belongs")
+                    key[d] = str()
+                    while (p <= n && index(" \t\n\r", substr(s, p, 1)) > 0) p++
+                    if (substr(s, p, 1) != ":") fail("no colon after a key")
+                    p++
+                    state = "value"
+                    continue
+                }
+                if (state == "value") {
+                    if (d == 0 && c != "{") fail("not an object")
+                    if (c == "]" && kind[d] == "a" && !elems[d]) { state = "close"; continue }
+                    if (d > 0) elems[d] = 1
+                    if (c == "{" || c == "[") {
+                        if (d > 0) print path() "\t" c
+                        d++
+                        kind[d] = (c == "{") ? "o" : "a"
+                        elems[d] = 0
+                        key[d] = 0
+                        state = (c == "{") ? "key" : "value"
+                        p++
+                        continue
+                    }
+                    if (c == "\"") {
+                        v = str()
+                        print path() "\t" v
+                        state = "after"
+                        continue
+                    }
+                    v = ""
+                    while (p <= n && substr(s, p, 1) ~ /[-+.0-9a-zA-Z]/) { v = v substr(s, p, 1); p++ }
+                    if (v !~ /^(true|false|null|-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?)$/) fail("a value that is none")
+                    print path() "\t" v
+                    state = "after"
+                    continue
+                }
+                # state "after": a value has ended.
+                if (c == ",") {
+                    if (kind[d] == "a") { key[d]++; state = "value" } else state = "key"
+                    p++
+                    continue
+                }
+                if ((c == "}" && kind[d] == "o") || (c == "]" && kind[d] == "a")) { state = "close"; continue }
+                fail("no comma or end where one belongs")
+            }
+            if (!done) fail("an end too early")
+        }'
+}
+
+# Reads fwupd's answer to the command $1 into "flat" (one line per value, see flatten); fails the
+# check when it is not JSON.
+read_answer()
+{
+    flat=$(printf '%s\n' "$answer" | flatten 2>&1) ||
+        fail "$(printf "fwupd's answer to fwupdmgr %s is not valid: %s\n" "$1" "$flat" | wrap '  ')"
+}
+
+# The enabled remotes that download a firmware list, one Id per line.
+ask get-remotes
+read_answer get-remotes
+remotes=$(printf '%s\n' "$flat" | LC_ALL=C awk -F '\t' '
+    $1 == "Remotes" && $2 == "[" { have = 1 }
+    { n = split($1, k, "/") }
+    n == 3 && k[1] == "Remotes" {
+        if (!(k[2] in seen)) { seen[k[2]] = 1; order[++m] = k[2] }
+        v[k[2], k[3]] = $2
+    }
+    END {
+        if (!have) { print "no list \"Remotes\" in it" > "/dev/stderr"; exit 3 }
+        for (i = 1; i <= m; i++) {
+            r = order[i]
+            if (v[r, "Enabled"] == "true" && v[r, "Kind"] == "download" && v[r, "Id"] != "") print v[r, "Id"]
+        }
+    }' 2>&1) || fail "$(printf "fwupd's list of remotes could not be read: %s\n" "$remotes" | wrap '  ')"
+
+# How old each firmware list is: the newest file in its directory.
+now=$(date +%s)
+lists=""
+stale=""
+have_list=0
+for r in $remotes
+do
+    case $r in
+        */* | .*) continue ;;
+    esac
+    newest=$(find "$METADATA/$r" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sed 's/\..*//' | sort -rn | sed -n 1p)
+    if [ -z "$newest" ]
+    then
+        lists="$lists
+  no firmware list from $r yet; get it: fwupdmgr refresh"
+        stale=1
+        continue
+    fi
+    have_list=1
+    lists="$lists
+  firmware list from $(date -d "@$newest" '+%Y-%m-%d %H:%M:%S %:z') ($r)"
+    if [ $((now - newest)) -gt "$LIST_MAX_AGE" ]
+    then
+        stale=1
+        lists="$lists
+$(printf 'older than %s days, so it is not being refreshed: fwupd-refresh.timer is %s and %s; refresh it now: fwupdmgr refresh\n' \
+            "$((LIST_MAX_AGE / 86400))" "$(systemctl is-enabled fwupd-refresh.timer 2>/dev/null || echo missing)" \
+            "$(systemctl is-active fwupd-refresh.timer 2>/dev/null || echo inactive)" | wrap '    ')"
+    fi
+done
+lists=${lists#?}
+if [ "$have_list" -eq 0 ]
+then
+    if [ -z "$remotes" ]
+    then
+        nothing_checked "  no firmware list is enabled (fwupdmgr get-remotes)
+  enable one: fwupdmgr enable-remote lvfs"
+    fi
+    nothing_checked "  fwupd has no firmware list yet; get it: fwupdmgr refresh"
+fi
+
+# The devices that fwupd could update at all, for the all-clear.
+ask get-devices
+read_answer get-devices
+updatable=$(printf '%s\n' "$flat" | LC_ALL=C awk -F '\t' '
+    $1 == "Devices" && $2 == "[" { have = 1 }
+    { n = split($1, k, "/") }
+    n == 4 && k[1] == "Devices" && k[3] == "Flags" && ($2 == "updatable" || $2 == "updatable-hidden") { u[k[2]] = 1 }
+    END {
+        if (!have) { print "no list \"Devices\" in it" > "/dev/stderr"; exit 3 }
+        c = 0
+        for (x in u) c++
+        print c
+    }' 2>&1) || fail "$(printf "fwupd's list of devices could not be read: %s\n" "$updatable" | wrap '  ')"
+
+# The devices with a newer firmware, one line each. fwupd lists the releases newest first
+# (measured with fwupd 2.0.20); the CVEs are those of every release newer than the installed one,
+# since installing the newest brings them all.
+ask get-updates --no-unreported-check --no-metadata-check
+read_answer get-updates
+# Fields separated by \037, so that an empty one stays a field.
+updates=$(printf '%s\n' "$flat" | LC_ALL=C awk -F '\t' '
+    BEGIN { sep = sprintf("%c", 31) }
+    $1 == "Devices" && $2 == "[" { have = 1 }
+    { n = split($1, k, "/") }
+    k[1] != "Devices" || n < 3 { next }
+    { dev = k[2]; if (!(dev in seen)) { seen[dev] = 1; order[++m] = dev } }
+    n == 3 { f[dev, k[3]] = $2; next }
+    n == 4 && k[3] == "Flags" && $2 == "needs-reboot" { reboot[dev] = 1; next }
+    n == 4 && k[3] == "Releases" { releases[dev]++; next }
+    n == 5 && k[3] == "Releases" && k[4] == "0" { first[dev, k[5]] = $2; next }
+    n == 6 && k[3] == "Releases" && k[5] == "Issues" && $2 ~ /^CVE-[0-9][0-9][0-9][0-9]-[0-9]+$/ && !((dev, $2) in cve_seen) {
+        cve_seen[dev, $2] = 1
+        cves[dev] = cves[dev] (cves[dev] == "" ? "" : ", ") $2
+    }
+    END {
+        if (!have) { print "no list \"Devices\" in it" > "/dev/stderr"; exit 3 }
+        for (i = 1; i <= m; i++) {
+            dev = order[i]
+            if (!releases[dev]) continue
+            print f[dev, "Name"] sep f[dev, "Vendor"] sep f[dev, "Version"] sep f[dev, "DeviceId"] sep (reboot[dev] ? 1 : 0) \
+                sep first[dev, "Version"] sep first[dev, "RemoteId"] sep first[dev, "ReleaseId"] sep first[dev, "Created"] \
+                sep releases[dev] sep cves[dev] sep f[dev, "UpdateError"]
+        }
+    }' 2>&1) || fail "$(printf "fwupd's list of updates could not be read: %s\n" "$updates" | wrap '  ')"
+
+count=0
+count_security=0
+body=""
+add()
+{
+    body="$body$1
+"
+}
+sep=$(printf '\037')
+while IFS="$sep" read -r name vendor version device_id reboot new remote release created releases cves error
+do
+    [ -n "$name$device_id" ] || continue
+    count=$((count + 1))
+    add "$(printf '%s%s: %s -> %s\n' "${name:-unnamed device}" "${vendor:+ ($vendor)}" "${version:-?}" "${new:-?}" | wrap '  ')"
+    when=""
+    case $created in
+        '' | *[!0-9]*) ;;
+        *) when=$(date -u -d "@$created" '+%Y-%m-%d' 2>/dev/null) ;;
+    esac
+    text="released ${when:-on an unknown date}"
+    if [ -n "$release" ]
+    then
+        text="$text (${remote:-remote} release $release)"
+    fi
+    if [ "${releases:-1}" -gt 1 ] 2>/dev/null
+    then
+        text="$text; $releases releases newer than the installed one"
+    fi
+    add "$(printf '%s\n' "$text" | wrap '    ')"
+    if [ -n "$cves" ]
+    then
+        count_security=$((count_security + 1))
+        add "$(printf 'fixes %s\n' "$cves" | wrap '    ')"
+    fi
+    if [ -n "$error" ]
+    then
+        add "$(printf 'fwupd cannot install it: %s\n' "$error" | wrap '    ')"
+        # The page fwupd itself names when it finds no EFI system partition.
+        case $error in
+            *ESP*) add "    see: https://github.com/fwupd/fwupd/wiki/PluginFlag:esp-not-found" ;;
+        esac
+    elif [ -n "$device_id" ]
+    then
+        if [ "$reboot" = 1 ]
+        then
+            add "    install it (needs a reboot):"
+        else
+            add "    install it:"
+        fi
+        add "      fwupdmgr update $device_id"
+    fi
+done <<EOF
+$updates
+EOF
+
+if [ "$count" -eq 0 ]
+then
+    if [ "$stale" ]
+    then
+        color=$orange
+    else
+        color=$green
+    fi
+    printf '%sFirmware updates: none\n%s\n%s\n%s%s\n' "$color" \
+        "$(printf 'fwupd knows %s updatable devices; the firmware list has nothing newer for them\n' "$updatable" | wrap '  ')" \
+        "$lists" "$footer" "$reset" | publish "$FILE"
+else
+    if [ "$count_security" -gt 0 ]
+    then
+        color=$red
+    else
+        color=$orange
+    fi
+    printf '%sFirmware updates: %s (%s security)\n%s  details: fwupdmgr get-updates\n%s\n%s%s\n' \
+        "$color" "$count" "$count_security" "$body" "$lists" "$footer" "$reset" | publish "$FILE"
+fi
+publish "$LAST" < "$FILE"
+show
+exit 0

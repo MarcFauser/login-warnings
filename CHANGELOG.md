@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [10.0.0] - 2026-12-17
+
+### Added
+
+- New check `firmware-updates`, registered where fwupd is installed: the firmware updates fwupd
+  knows of, each with the installed and the newest version, when it was released, how many
+  releases lie in between, the CVEs all of them fix, and either `fwupdmgr update <device>` (with
+  "needs a reboot" where fwupd says so) or fwupd's reason why it cannot install it. fwupd's own
+  login message counts only updates it can install right now; an update it cannot install, such
+  as a Secure Boot dbx update while the EFI system partition is not mounted (as with
+  proxmox-boot-tool), showed nothing at login and is listed here. Red when a pending release fixes
+  a CVE, orange for other updates and for a firmware list older than two days, green when nothing
+  is newer. Runs at boot, after dpkg and after apt update; it asks the running fwupd and downloads
+  nothing (fwupd refreshes its list itself, hourly).
+- fwupd answers in JSON, which the check reads with a JSON reader in awk, so that it needs nothing
+  beyond what every Debian has.
+
 ## [9.0.0] - 2026-12-15
 
 ### Added
