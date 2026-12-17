@@ -10,8 +10,9 @@
 # refreshed, green when nothing is newer. A failed check shows CHECK FAILED in orange with the last
 # successful result (kept in /run/login-warnings/.firmware-updates.last).
 #
-# fwupd downloads its firmware list (LVFS metadata) itself, hourly through fwupd-refresh.timer, and
-# never installs firmware by itself. Its own login message counts only updates it can install
+# fwupd downloads its firmware list (LVFS metadata) itself: fwupd-refresh.timer runs hourly, and
+# fwupd fetches the list again once it is a day old and has changed. It never installs firmware
+# by itself. Its own login message counts only updates it can install
 # right now, so an update it cannot install (a UEFI dbx update while the EFI system partition is
 # not mounted, as with proxmox-boot-tool) shows nothing there; here it is listed with fwupd's
 # reason. The check asks the running fwupd (fwupdmgr --json) and downloads nothing.
@@ -30,10 +31,11 @@ DIR=/run/login-warnings
 FILE=$DIR/firmware-updates
 # Hidden from the login display: the last successful result.
 LAST=$DIR/.firmware-updates.last
-# fwupd keeps each downloaded firmware list here, in a directory named after its remote.
-METADATA=/var/lib/fwupd/metadata
-# Seconds: fwupd-refresh.timer refreshes hourly, so a list older than two days is not refreshed.
-LIST_MAX_AGE=172800
+# Seconds. fwupd downloads a list again only when it is older than the remote's RefreshInterval
+# (a day for the LVFS) and its signature has changed; an unchanged list keeps its old time. So a
+# list may be days old without anything being wrong. fwupdmgr itself warns at 30 days
+# (age_limit_days in src/fu-util.c, fwupd 2.0.20), and so does this check.
+LIST_MAX_AGE=2592000
 # Seconds fwupd gets to answer; at boot the first question starts it.
 WAIT=60
 
@@ -284,7 +286,8 @@ read_answer()
         fail "$(printf "fwupd's answer to fwupdmgr %s is not valid: %s\n" "$1" "$flat" | wrap '  ')"
 }
 
-# The enabled remotes that download a firmware list, one Id per line.
+# The enabled remotes that download a firmware list, one per line: its Id and the time of its list
+# (fwupd's Mtime, the modification time of the list file; -1 when there is none).
 ask get-remotes
 read_answer get-remotes
 remotes=$(printf '%s\n' "$flat" | LC_ALL=C awk -F '\t' '
@@ -298,21 +301,22 @@ remotes=$(printf '%s\n' "$flat" | LC_ALL=C awk -F '\t' '
         if (!have) { print "no list \"Remotes\" in it" > "/dev/stderr"; exit 3 }
         for (i = 1; i <= m; i++) {
             r = order[i]
-            if (v[r, "Enabled"] == "true" && v[r, "Kind"] == "download" && v[r, "Id"] != "") print v[r, "Id"]
+            if (v[r, "Enabled"] == "true" && v[r, "Kind"] == "download" && v[r, "Id"] != "" && v[r, "Id"] !~ /[ \t]/)
+                print v[r, "Id"] " " v[r, "Mtime"]
         }
     }' 2>&1) || fail "$(printf "fwupd's list of remotes could not be read: %s\n" "$remotes" | wrap '  ')"
 
-# How old each firmware list is: the newest file in its directory.
+# How old each firmware list is.
 now=$(date +%s)
 lists=""
 stale=""
 have_list=0
-for r in $remotes
+while read -r r newest
 do
-    case $r in
-        */* | .*) continue ;;
+    [ -n "$r" ] || continue
+    case $newest in
+        '' | *[!0-9]* | 0) newest="" ;;
     esac
-    newest=$(find "$METADATA/$r" -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sed 's/\..*//' | sort -rn | sed -n 1p)
     if [ -z "$newest" ]
     then
         lists="$lists
@@ -327,11 +331,13 @@ do
     then
         stale=1
         lists="$lists
-$(printf 'older than %s days, so it is not being refreshed: fwupd-refresh.timer is %s and %s; refresh it now: fwupdmgr refresh\n' \
+$(printf 'older than %s days, when fwupd itself warns; fwupd-refresh.timer is %s and %s; refresh it now: fwupdmgr refresh\n' \
             "$((LIST_MAX_AGE / 86400))" "$(systemctl is-enabled fwupd-refresh.timer 2>/dev/null || echo missing)" \
             "$(systemctl is-active fwupd-refresh.timer 2>/dev/null || echo inactive)" | wrap '    ')"
     fi
-done
+done <<EOF
+$remotes
+EOF
 lists=${lists#?}
 if [ "$have_list" -eq 0 ]
 then

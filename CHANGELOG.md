@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [10.0.1] - 2026-12-17
+
+### Fixed
+
+- `firmware-updates` warned about a firmware list older than two days, which an unchanged list
+  reaches without anything being wrong: fwupd fetches the list again only once it is a day old,
+  and when its signature has not changed it keeps the old list and its time. The warning now comes
+  at 30 days, where fwupdmgr itself warns, with the time taken from fwupd's own answer (`Mtime` of
+  the remote) instead of the files in its metadata directory.
+
 ## [10.0.0] - 2026-12-17
 
 ### Added

@@ -845,19 +845,38 @@ shows `failed-units: CHECK FAILED` with the reason and goes on.
 ## firmware-updates: firmware from fwupd
 
 fwupd updates the firmware of devices (system firmware, disks, the UEFI Secure Boot databases and
-more) from the Linux Vendor Firmware Service (LVFS). Its `fwupd-refresh.timer` downloads the
-firmware list every hour, but nothing installs firmware by itself, and fwupd's own login message
-(`/etc/update-motd.d/85-fwupd`) counts only the updates it can install right now. An update it
-cannot install shows nothing there: a Secure Boot dbx update, for one, while fwupd finds no EFI
-system partition, which is the normal state on a Proxmox VE host whose `proxmox-boot-tool` keeps
-the partitions unmounted.
+more) from the Linux Vendor Firmware Service (LVFS). Its `fwupd-refresh.timer` runs every hour,
+and fwupd fetches the firmware list again once it is a day old and has changed. Nothing installs
+firmware by itself, and fwupd's own login message (`/etc/update-motd.d/85-fwupd`) counts only the
+updates it can install right now. An update it cannot install shows nothing there: a Secure Boot
+dbx update, for one, while fwupd finds no EFI system partition, which is the normal state on a
+Proxmox VE host whose `proxmox-boot-tool` keeps the partitions unmounted.
 
 The check asks the running fwupd (`fwupdmgr get-updates --json`, without downloading anything)
 and lists every device for which the firmware list has a newer release: the installed and the
 newest version, when the newest was released, how many releases lie in between, and the CVEs that
 any of them fixes, since installing the newest brings them all. Then either the command, with
 "needs a reboot" where fwupd says so, or fwupd's reason why it cannot install it (for a missing
-EFI system partition, the page fwupd itself names).
+EFI system partition, the page fwupd itself names). On a Proxmox VE host:
+
+```
+Firmware updates: 1 (1 security)
+  UEFI dbx (Microsoft): 20230501 -> 20260707
+    released 2026-07-07 (lvfs release 150556); 5 releases newer than the
+    installed one
+    fixes CVE-2026-8863, CVE-2025-47827, CVE-2025-3052, CVE-2024-7344
+    fwupd cannot install it: Not updatable as UEFI ESP partition not
+    detected
+    see: https://github.com/fwupd/fwupd/wiki/PluginFlag:esp-not-found
+  details: fwupdmgr get-updates
+  firmware list from 2026-12-16 08:25:39 +01:00 (lvfs)
+  checked 2026-12-17 01:16:34 +01:00 (by hand)
+  check again: firmware-updates-check
+```
+
+The time of the firmware list is the last time fwupd fetched a changed one; an unchanged list
+keeps its time, so it may be days old with nothing wrong. Only beyond 30 days, when fwupd itself
+warns, the section names the state of `fwupd-refresh.timer`.
 
 fwupd answers in JSON. The check reads it with a JSON reader written in awk, so that it needs
 nothing beyond what every Debian has; Perl's `JSON::PP`, `python3` and `jq` are not always there.
@@ -869,12 +888,13 @@ In the tests, `JSON::PP` reads the same answers and must give the same result.
 | updates, none of them fixing a CVE | `Firmware updates: <count> (0 security)`, each device with its versions and `fwupdmgr update <device id>` (orange) |
 | a pending release fixes a CVE | `Firmware updates: <count> (<n> security)` and `fixes CVE-...` (red) |
 | fwupd cannot install an update | `fwupd cannot install it:` and its reason instead of the command (color as above) |
-| the firmware list is older than two days | an extra line with the state of `fwupd-refresh.timer` and `fwupdmgr refresh` (orange, also under `none`) |
+| the firmware list is older than 30 days | an extra line with the state of `fwupd-refresh.timer` and `fwupdmgr refresh` (orange, also under `none`) |
 | fwupd has no firmware list, or no remote that downloads one is enabled | `Firmware updates: NOTHING CHECKED` (orange) |
 | fwupd does not answer within 60 seconds, fails, or its answer is not JSON | `Firmware updates: CHECK FAILED` with the reason, then the last successful result (orange); exit status 1 |
 
 The section shows the state when the check last ran: at boot, after dpkg and after apt update.
-A new release on the LVFS appears after fwupd's next refresh and the next of those runs. After
+A new release on the LVFS appears after fwupd has fetched the changed list (within a day) and the
+next of those runs. After
 installing firmware (and the reboot it needs), run `firmware-updates-check`.
 
 ## Requirements

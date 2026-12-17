@@ -1160,7 +1160,7 @@ Version 9.0.0: a new check.
 ## 2026-12-17 - 10.0.0: firmware updates from fwupd
 
 The user asked whether fwupd ran on the servers and showed missing firmware at login. It is
-installed on a few Proxmox hosts, refreshes its firmware list hourly, installs nothing by itself,
+installed on a few Proxmox hosts, refreshes its firmware list by itself, installs nothing by itself,
 and has a login message of its own. On one host that message was an empty file although
 `fwupdmgr get-updates` listed a Secure Boot dbx update, 20230501 to 20260707: fwupd counts only
 updates it can install right now, and this one it could not ("Not updatable as UEFI ESP partition
@@ -1175,9 +1175,20 @@ The JSON lists every release newer than the installed one, newest first; the dbx
 five, four of them with CVEs, the newest with none. So the CVEs are collected over all of them.
 
 Two choices were the user's. The check runs at boot, after dpkg and after apt update, like
-`apt-updates`, not at login like `failed-units`: fwupd itself refreshes only hourly, so a login
-would gain little, and after a boot the first login would have to start fwupd, which was not
-measured. And red when a pending release fixes a CVE, orange otherwise, as for package updates.
+`apt-updates`, not at login like `failed-units`: fwupd itself fetches its list at most once a day,
+so a login would gain little, and after a boot the first login would have to start fwupd, which
+was not measured. And red when a pending release fixes a CVE, orange otherwise, as for package
+updates.
+
+The first version also warned when the firmware list was older than two days, read from the files
+in fwupd's metadata directory. The trial on the host showed a list 17 hours old although the timer
+runs hourly, and fwupd's source (2.0.20) explains it: `fwupd_remote_needs_refresh` lets a refresh
+through only once the list is older than the remote's `RefreshInterval` (a day for the LVFS), and
+when the signature it downloads first is unchanged, it stops without rewriting the list
+(`fwupd-client.c`, "metadata signature of %s is unchanged, skipping"). The time stays that of the
+last changed list, so two quiet days on the LVFS would have raised a false warning. The check now
+takes the time from fwupd's own answer (`Mtime` in `get-remotes`, instead of a guessed directory)
+and warns at 30 days, where `fwupdmgr` itself does (`age_limit_days`).
 
 The first version read the JSON with Perl's `JSON::PP`, present on both hosts. The user asked what
 happens where Perl is missing, and it is missing more often than it seemed: the WSL instance the
@@ -1192,11 +1203,16 @@ the WSL instance for that. The comparison made the reader stricter where it had 
 had turned a raw control character inside a string into a space, which `JSON::PP` refuses, and
 now refuses it too.
 
-Tested with 22 states of the check against a fake `fwupdmgr` fed with the two hosts' answers (the
-dbx update fwupd cannot install, nothing newer, an update it can install, one with a CVE and a
-reboot next to one without, an old list, no list, no enabled remote, no fwupd, a failure after a
-good run, a hang, broken and incomplete answers, exit status 2, UTF-8 and `\u` escapes in names,
-a long name) and 11 inputs and 21 broken ones for the reader. 23 copies with one mistake each fail
-there; three of them first went through and showed two missing cases and the lenient spot above.
+Tested with 24 states of the check against a fake `fwupdmgr` fed with the two hosts' answers, one
+of them the first host's three answers exactly as they came (the dbx update fwupd cannot install,
+nothing newer, an update it can install, one with a CVE and a reboot next to one without, a list
+20 and 31 days old, no list, no enabled remote, no fwupd, a failure after a good run, a hang,
+broken and incomplete answers, exit status 2, UTF-8 and `\u` escapes in names, a long name), and
+14 inputs and 21 broken ones for the reader. 23 copies with one mistake each fail there; three of
+them first went through and showed two missing cases and the lenient spot above. On the host,
+from a temporary folder with its own result folder: the section the README shows, in 107 ms, the
+awk reader
+equal to `JSON::PP` on its three real answers (55 KB), the results of the other checks untouched.
 
-Version 10.0.0: a new check.
+Version 10.0.0: a new check. The list age from fwupd's answer and the 30 days came as 10.0.1 the
+same night, before either version was published.
