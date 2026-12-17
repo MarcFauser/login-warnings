@@ -54,7 +54,7 @@ Nine checks:
 | `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
 | `failed-units` | systemd units in the state "failed", each with when and why it failed and what starts it (for a timer, its next run), with the commands that show why, start it again and clear the state. Asked each time the display is shown, not at boot, dpkg or apt update. |
 | `firmware-updates` | Firmware updates that fwupd knows of, also those fwupd cannot install right now (with its reason): the installed and the newest version, the release date, the CVEs fixed in between, and the `fwupdmgr update` command; red when a release fixes a CVE. |
-| `docker-updates` | Docker images whose registry has a newer image for this host's platform, whether a container uses them or not, and containers that still run an older image than their tag: the versions or build dates, the containers, and the `docker compose` commands for exactly the services concerned (`docker pull` for other containers, `docker image rm` as the other choice for an unused image). |
+| `docker-updates` | Docker images whose registry has a newer image for this host's platform, whether a container uses them or not, images built here whose base image has a newer one, and containers that still run an older image than their tag: the versions or build dates, the containers, and the `docker compose` commands for exactly the services concerned (`docker pull` or `docker build --pull` for other containers, `docker image rm` as the other choice for an unused image). |
 
 ## How it works
 
@@ -970,11 +970,40 @@ by hand, within 80 seconds together; a registry that cannot be reached is asked 
 boot and after a dpkg run the check compares with their last answers, and the section says when
 those were given; a login never waits for the network. After updating, run `docker-updates-check`.
 
-Not checked, and listed as such without turning the section orange: an image built on the host
-(no registry digest; with the containerd store, an image docker compose built under a name of its
-own, which has a digest too), a container created from a digest or an image ID instead of a tag,
-and an image whose registry wants a login. The check reads no credentials, neither
-`/root/.docker/config.json` nor a credential helper; a private image is therefore not checked.
+An image built on the host (no registry digest; with the containerd store, an image docker compose
+built under a name of its own, which has a digest too) has no registry of its own to ask. It is
+checked through its base images instead: when one has a newer image, the build is listed for a
+rebuild, with `docker compose -p <project> build --pull <service>` and `up -d` for a compose
+service (the `--pull` fetches the new base). The bases are those BuildKit recorded in the image's
+provenance attestation (found on images that `docker compose build` made with Docker 29), which
+Docker keeps with the containerd image store; `docker image inspect` does not show it, the check
+reads it with `ctr`
+(from `containerd.io` or Debian's `containerd`) from containerd's content store. It names every
+`FROM` image, also of a build stage, with the digest it had then; a frontend from `# syntax=` is
+left out. Without an attestation (the graph drivers, or `--provenance=false`) the base is the
+pulled image with the most layers that are the first layers of the build. A base that is tagged
+here itself is shown as the base of its builds and, when one of them is in use, no longer counts
+as not in use:
+
+```
+  php-php84:latest: base image php:8.4-fpm 8.4.28-fpm-trixie ->
+    8.4.29-fpm-trixie, rebuild
+    base image built 2026-11-19, registry image 2026-12-17
+    used by php84-1 (compose project php)
+  php:8.4-fpm: 8.4.28-fpm-trixie -> 8.4.29-fpm-trixie
+    local image built 2026-11-19, registry image 2026-12-17
+    used by no container, base of php-php84:latest
+  update compose project php:
+    cd /srv/php
+    docker compose -p php build --pull php84
+    docker compose -p php up -d php84
+```
+
+Not checked, and listed as such without turning the section orange: a build whose base is not
+known (no attestation and no pulled image it starts with) or is pinned to a digest, a container
+created from a digest or an image ID instead of a tag, and an image whose registry wants a login.
+The check reads no credentials, neither `/root/.docker/config.json` nor a credential helper; a
+private image is therefore not checked.
 
 | State | Section |
 | --- | --- |
@@ -982,7 +1011,9 @@ and an image whose registry wants a login. The check reads no credentials, neith
 | a registry has a newer image for a tag | `Docker image updates: <count>`, each image with its versions or build dates and its containers, then the commands (orange) |
 | ... and no container uses the image | `used by no container`, `(<n> not in use)` in the title, `docker pull` or `docker image rm` (orange) |
 | a container runs an older image than its tag | `newer local image, not yet used by every container`, `runs an older image`, and `up -d` for it (orange) |
-| an image built on the host, a container created from a digest or an image ID, a registry that wants a login | listed under `not checked:`, the color unchanged (green when all else is current) |
+| an image built here whose base has a newer image | `base image <base> <versions>, rebuild`, `build --pull` and `up -d` for a compose service, `docker build --pull` for other containers, `docker image rm` as the other choice when no container uses it (orange) |
+| a base image tagged here | `base of <build>` with its own entry; not counted as not in use while one of its builds is in use |
+| a build whose base is not known or pinned to a digest, a container created from a digest or an image ID, a registry that wants a login | listed under `not checked:`, the color unchanged (green when all else is current) |
 | a registry cannot be reached, limits pulls (HTTP 429), no longer has the tag, answers with an error; registries not asked yet or out of time | listed under `not checked:` with the reason; `Docker image updates: none found, <n> not checked` (orange) |
 | Docker is not installed, or neither `curl` nor GNU `wget` | `Docker image updates: NOTHING CHECKED` (orange) |
 | `docker` does not answer within 60 seconds or fails, or its answer cannot be read | `Docker image updates: CHECK FAILED` with the reason, then the last successful result (orange); exit status 1 |
@@ -1000,7 +1031,7 @@ and an image whose registry wants a login. The check reads no credentials, neith
 - for `firmware-updates`: fwupd (`fwupd`), with its `fwupd-refresh.timer` downloading the firmware
   list
 - for `docker-updates`: Docker (`docker`), `curl` or GNU `wget`, and access to the image
-  registries over HTTPS
+  registries over HTTPS; for the base images of builds with the containerd store, `ctr`
 
 ## Installation
 

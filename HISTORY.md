@@ -1301,3 +1301,40 @@ from a temporary folder on the three hosts: the three updates PatchMon reports o
 everything current on the third, also with GNU `wget` instead of `curl`; 2 to 8 seconds each.
 
 Version 11.0.0: a new check.
+
+## 2026-12-18 - 11.1.0: images built here, through their base images
+
+The first display of 11.0.0 listed two images docker compose had built as "built here, not
+checked", and the user pointed out that such images are usually built on an official image: when
+that one has an update, the build needs one too. The two builds started from `php:8.4-fpm` and
+`php:8.5-fpm`, and two traces link a build to its base. The build's layers begin with exactly the
+base's layers (12 of 14). And BuildKit had attached a provenance attestation to the image index:
+an SLSA v1 statement whose `resolvedDependencies` names `pkg:docker/php@8.4-fpm` with the digest
+it resolved to, the index `php:8.4-fpm` had been pulled as. `docker image inspect` does not show
+it; `ctr -n moby content get` reads the index, the attestation manifest and the statement from
+containerd's content store, and `ctr` was on all three hosts (from `containerd.io` and from
+Debian's `containerd`).
+
+How BuildKit writes these is read in its source (master, `util/purl/image.go` and
+`solver/llbsolver/provenance/predicate.go`): every image a build uses becomes
+`pkg:docker/<name>@<tag>?platform=...`, with a `digest=` qualifier when it was pinned, local OCI
+layouts `pkg:oci/...`; the older SLSA v0.2 form lists the same under `materials`. A `# syntax=`
+frontend is named in the request's `source` argument, and is left out: its update does not change
+the image.
+
+So the attestation decides where there is one: exact tag and digest at build time, every `FROM`
+including build stages. Where there is none (graph drivers, or provenance switched off), the
+layers decide, with the longest match, since an image also starts with the layers of its base's
+base. The base is then compared like any pulled image, with the same answers and cache; a tag
+that is a local image and a base at once is asked once per run. A base image tagged here is shown
+as the base of its builds and, while one of them is in use, no longer as not in use: `build
+--pull` fetches it, and pulling or removing it alone would change nothing.
+
+Tested with six more states (the attestation with a frontend and an SBOM layer that names an
+image in the same places, at boot, current; the layers with the longest match, a build in use
+without compose and an unused one, one without a known base; several bases in the v0.2 form, a
+pinned base, an unreachable one, also next to an outdated one) and ten more broken copies, all
+caught. On the host with the builds: both listed for a rebuild, base 8.4.28 -> 8.4.29 and
+8.5.13 -> 8.5.14, read from their attestations; the other two hosts unchanged.
+
+Version 11.1.0: an addition to the new check.

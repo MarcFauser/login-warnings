@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.1.0] - 2026-12-18
+
+### Added
+
+- `docker-updates` checks images built on the host through their base images: when a base has a
+  newer image in its registry, the build is listed for a rebuild ("base image php:8.4-fpm
+  8.4.28 -> 8.4.29, rebuild"), with `docker compose -p <project> build --pull <service>` and
+  `up -d` for a compose service, `docker build --pull` and a note to recreate for other
+  containers, and `docker image rm` as the other choice for a build no container uses. The bases
+  are the images BuildKit recorded in the build's provenance attestation (SLSA v1 or v0.2), which
+  Docker keeps with the containerd image store and which the check reads with `ctr` from
+  containerd's content store; a `# syntax=` frontend is left out, a base pinned to a digest is
+  named but not checked. Without an attestation (the graph drivers, or provenance switched off)
+  the base is the pulled image with the most layers that are the first layers of the build. A
+  base image that is tagged here itself is shown as the base of its builds, and when one of those
+  is in use it no longer counts as not in use: the rebuild pulls it. Until now a build was only
+  "built here, not checked".
+- A tag is asked once per run, also when it is a local image and a base at the same time.
+
 ## [11.0.0] - 2026-12-18
 
 ### Added

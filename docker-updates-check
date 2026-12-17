@@ -22,9 +22,13 @@
 # asked after every apt update and when the check runs by hand; at boot and after a dpkg run it
 # compares with their last answers, so a login never waits for the network.
 #
-# Images built on this host (no registry digest), and containers created from a digest or an
-# image ID, are listed as not checked. Registry answers are JSON; a small JSON reader in awk reads
-# them, so the check needs no more than docker, curl or GNU wget, and what every Debian has.
+# An image built on this host is checked through its base images: the ones BuildKit recorded in
+# the image's provenance attestation (kept with the containerd image store, read with ctr), else
+# the pulled image whose layers it starts with. When a base has a newer image, it is listed for a
+# rebuild (docker compose build --pull for a compose service). A build without a known base, and
+# containers created from a digest or an image ID, are listed as not checked. Registry answers
+# are JSON; a small JSON reader in awk reads them, so the check needs no more than docker, curl or
+# GNU wget, and what every Debian has.
 #
 # Usage: docker-updates-check [--quiet] [--trigger boot|dpkg|apt|manual]
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -389,11 +393,25 @@ dock image inspect $image_ids > "$work/images.raw" || docker_failed "image inspe
 
 # One record per image reference (unit separator between the fields): the reference as docker
 # shows it, its full form, the image the tag points to, the registry digests it was pulled as,
-# its platform, when it was built, its version label, and the containers created from it (record
+# its platform, when it was built, its version label; for an image built here (no registry
+# digest) 1, and the local image it was built on as far as the layers tell (reference as shown,
+# full form, registry digests, when built); last the containers created from it (record
 # separator between them; name, state, compose project, service, working directory,
 # configuration files and whether it runs an older image than the tag, group separator between
 # those). Containers created from a digest or an image ID go to $work/pinned.
 LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_AWK"'
+    # The registry digests of image x for repository r (full form without the tag).
+    function digests_for(x, r,   t, ds, j, at, out) {
+        out = ""
+        t = split(digests[x], ds, " ")
+        for (j = 1; j <= t; j++) {
+            at = index(ds[j], "@")
+            if (at == 0) continue
+            canon(substr(ds[j], 1, at - 1))
+            if (R_HOST "/" R_REPO == r) out = out (out == "" ? "" : " ") substr(ds[j], at + 1)
+        }
+        return out
+    }
     FILENAME == ARGV[1] {
         n = split($1, k, "/")
         if (k[1] != "images" || n < 3) next
@@ -409,6 +427,8 @@ LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_A
         if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "org.opencontainers.image.version") label[i] = $2
         # docker compose labels the images it builds with its project.
         if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "com.docker.compose.project") built[i] = $2
+        # An image starts with the layers of the image it was built on.
+        if (n == 5 && k[3] == "RootFS" && k[4] == "Layers" && $2 != "[") { lay[i] = lay[i] " " $2; nl[i]++ }
         # What tells two images of one platform apart: when it was built, its layers and its
         # configuration. Two image IDs with the same of these are the same image under two
         # indexes (an index can move while this platform stays).
@@ -472,18 +492,35 @@ LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_A
             # to ask a registry about.
             if (i != "" && built[i] != "" && index(repo, "docker.io/library/") == 1) i_built = 1
             else i_built = 0
-            if (i != "" && !i_built) {
-                t = split(digests[i], ds, " ")
-                for (j = 1; j <= t; j++) {
-                    at = index(ds[j], "@")
-                    if (at == 0) continue
-                    canon(substr(ds[j], 1, at - 1))
-                    if (R_HOST "/" R_REPO == repo) dl = dl (dl == "" ? "" : " ") substr(ds[j], at + 1)
+            if (i != "" && !i_built) dl = digests_for(i, repo)
+            # Built here: the pulled image with the most layers that are the first layers of
+            # this one, under a tag with a registry digest.
+            here = (i != "" && dl == "") ? 1 : 0
+            lb_shown = ""; lb_canon = ""; lb_dig = ""; lb_created = ""; best = 0
+            if (here) {
+                for (y = 1; y <= m; y++) {
+                    xx = order[y]
+                    if (xx == i || nl[xx] == 0 || nl[xx] >= nl[i] || nl[xx] <= best) continue
+                    if (index(lay[i] " ", lay[xx] " ") != 1) continue
+                    t2 = split(tags[xx], tl2, " ")
+                    for (z = 1; z <= t2; z++) {
+                        c2 = canon(tl2[z])
+                        if (c2 == "") continue
+                        r2 = R_HOST "/" R_REPO
+                        if (built[xx] != "" && index(r2, "docker.io/library/") == 1) continue
+                        d2 = digests_for(xx, r2)
+                        if (d2 == "") continue
+                        best = nl[xx]; lb_shown = tl2[z]; lb_canon = c2; lb_dig = d2
+                        lb_created = substr(created[xx], 1, 10)
+                        break
+                    }
                 }
             }
             plat = (i != "") ? os[i] "/" arch[i] "/" variant[i] : ""
-            printf "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n", shown[c], us, c, us, (i != "" ? id[i] : ""), us, dl, us, plat, us,
-                (i != "" ? substr(created[i], 1, 10) : ""), us, (i != "" ? label[i] : ""), us, users[c] > (work "/refs.unsorted")
+            printf "%s%s%s%s%s%s%s%s%s%s%s%s%s%s", shown[c], us, c, us, (i != "" ? id[i] : ""), us, dl, us, plat, us,
+                (i != "" ? substr(created[i], 1, 10) : ""), us, (i != "" ? label[i] : ""), us > (work "/refs.unsorted")
+            printf "%s%s%s%s%s%s%s%s%s%s%s\n", here, us, lb_shown, us, lb_canon, us, lb_dig, us, lb_created, us,
+                users[c] > (work "/refs.unsorted")
         }
     }' "$work/images.flat" "$work/containers"
 : >> "$work/refs.unsorted"
@@ -744,6 +781,15 @@ EOF
         cache_put T "$1" "$t_time" "$t_state" "$t_digest" "$t_kind" "$t_reason"
         return
     fi
+    # Asked already in this run (a base image that is also tagged here).
+    t_line=$(LC_ALL=C awk -F "$us" -v a="$1" '$1 == "T" && $2 == a { print; exit }' "$work/cache.new")
+    if [ -n "$t_line" ]
+    then
+        IFS=$us read -r _ _ _ t_state t_digest t_kind t_reason <<EOF
+$t_line
+EOF
+        return
+    fi
     if ! can_ask "$2"
     then
         t_state=$s_state; t_reason=$s_reason
@@ -939,8 +985,9 @@ add_not_checked()
 }
 
 # The containers of a reference, one line each, with their project and state; also notes what
-# they need: $work/compose gets project, directory, files, service and pull/up, plain_cmds the
-# rest. $1 the users field, $2 the reference as shown, $3 1 when the registry has a newer image.
+# they need: $work/compose gets project, directory, files, service and what to do (0 recreate,
+# 1 pull, 2 build), plain_cmds the rest. $1 the users field, $2 the reference as shown, $3 1 when
+# the registry has a newer image, 2 when the image was built here on a base that has one.
 user_lines()
 {
     u_lines=""
@@ -969,7 +1016,7 @@ EOF
         fi
         u_lines="$u_lines$(printf 'used by %s%s\n' "$u_name" "${u_notes:+ ($u_notes)}" | wrap_entry '    ')
 "
-        if [ "$u_newer" = 1 ] || [ "$u_old" = 1 ]
+        if [ "$u_newer" != 0 ] || [ "$u_old" = 1 ]
         then
             if [ -n "$u_proj" ] && [ -n "$u_svc" ]
             then
@@ -981,6 +1028,11 @@ EOF
 $(command_lines '    ' "docker pull $(shell_word "$u_shown")")
 $(printf 'then recreate %s with the options it was created with\n' "$u_name" | wrap '    ')
 "
+                elif [ "$u_newer" = 2 ]
+                then
+                    plain_cmds="$plain_cmds  update container $u_name:
+$(printf 'rebuild %s with docker build --pull, then recreate %s with the options it was created with\n' "$u_shown" "$u_name" | wrap '    ')
+"
                 else
                     plain_cmds="$plain_cmds$(printf 'recreate container %s with the options it was created with, so it runs the newer local image\n' "$u_name" | wrap '  ')
 "
@@ -990,78 +1042,312 @@ $(printf 'then recreate %s with the options it was created with\n' "$u_name" | w
     done
 }
 
-while IFS=$us read -r shown canon tagid digests plat created label users <&3
-do
-    [ -n "$canon" ] || continue
-    host=${canon%%/*}
-    rest=${canon#*/}
-    repo=${rest%:*}
-    tag=${rest##*:}
-    api=$host
-    if [ "$host" = docker.io ]
+# Compares what tag $1 (full form) points to in its registry with the local image, pulled as one
+# of the digests $2, for platform $3: cmp_verdict (current, update, info, unasked or problem),
+# cmp_why, and for an update cmp_r_created and cmp_r_version (the registry image's build date and
+# version annotation, else from its configuration: cmp_r_label), cmp_l_created and cmp_l_version
+# (the same for the local one, from its index, when it has annotations).
+compare_ref()
+{
+    cmp_verdict=""; cmp_why=""; cmp_r_created=""; cmp_r_version=""; cmp_r_label=""
+    cmp_l_created=""; cmp_l_version=""
+    cmp_host=${1%%/*}
+    cmp_rest=${1#*/}
+    cmp_repo=${cmp_rest%:*}
+    cmp_tag=${cmp_rest##*:}
+    cmp_api=$cmp_host
+    if [ "$cmp_host" = docker.io ]
     then
-        api=registry-1.docker.io
+        cmp_api=registry-1.docker.io
     fi
-    verdict=""; why=""; r_created=""; r_version=""; l_version=""; vr_label=""
-    if [ -z "$tagid" ]
-    then
-        verdict=info; why="the image is no longer here"
-    elif [ -z "$digests" ]
-    then
-        verdict=info; why="built here or loaded from a file, not pulled from a registry"
-    else
-        tag_lookup "$canon" "$api" "$repo" "$tag"
-        case $t_state in
-            ok)
-                case " $digests " in
-                    *" $t_digest "*) verdict=current ;;
-                esac
-                if [ -z "$verdict" ]
+    tag_lookup "$1" "$cmp_api" "$cmp_repo" "$cmp_tag"
+    case $t_state in
+        ok)
+            case " $2 " in
+                *" $t_digest "*) cmp_verdict=current ;;
+            esac
+            if [ -z "$cmp_verdict" ]
+            then
+                resolve "$cmp_api" "$cmp_repo" "$t_digest" "$3" "$t_kind"
+                if [ "$p_state" != ok ]
                 then
-                    resolve "$api" "$repo" "$t_digest" "$plat" "$t_kind"
-                    if [ "$p_state" != ok ]
-                    then
-                        verdict=$p_state; why=$p_reason
-                    elif [ "$p_pm" = none ]
-                    then
-                        verdict=error; why="the registry's newest image has none for ${plat%/}"
-                    else
-                        r_pm=$p_pm; r_created=$p_created; r_version=$p_version
-                        verdict=update; l_state=""; l_reason=""
-                        for d in $digests
-                        do
-                            resolve "$api" "$repo" "$d" "$plat" ""
-                            if [ "$p_state" = ok ]
-                            then
-                                if [ "$p_pm" = "$r_pm" ]
-                                then
-                                    verdict=current
-                                    break
-                                fi
-                                l_version=${l_version:-$p_version}
-                            elif [ "$p_state" != missing ]
-                            then
-                                # A digest the registry no longer has is older than the tag: it
-                                # counts as different. Anything else leaves it open.
-                                l_state=$p_state; l_reason=$p_reason
-                            fi
-                        done
-                        if [ "$verdict" = update ] && [ -n "$l_state" ]
+                    cmp_verdict=$p_state; cmp_why=$p_reason
+                elif [ "$p_pm" = none ]
+                then
+                    cmp_verdict=error; cmp_why="the registry's newest image has none for ${3%/}"
+                else
+                    cmp_r_pm=$p_pm; cmp_r_created=$p_created; cmp_r_version=$p_version
+                    cmp_verdict=update; cmp_l_state=""; cmp_l_reason=""
+                    for cmp_d in $2
+                    do
+                        resolve "$cmp_api" "$cmp_repo" "$cmp_d" "$3" ""
+                        if [ "$p_state" = ok ]
                         then
-                            verdict=$l_state; why=$l_reason
+                            if [ "$p_pm" = "$cmp_r_pm" ]
+                            then
+                                cmp_verdict=current
+                                break
+                            fi
+                            cmp_l_version=${cmp_l_version:-$p_version}
+                            cmp_l_created=${cmp_l_created:-$p_created}
+                        elif [ "$p_state" != missing ]
+                        then
+                            # A digest the registry no longer has is older than the tag: it
+                            # counts as different. Anything else leaves it open.
+                            cmp_l_state=$p_state; cmp_l_reason=$p_reason
                         fi
+                    done
+                    if [ "$cmp_verdict" = update ] && [ -n "$cmp_l_state" ]
+                    then
+                        cmp_verdict=$cmp_l_state; cmp_why=$cmp_l_reason
                     fi
                 fi
-                ;;
-            *) verdict=$t_state; why=$t_reason ;;
-        esac
-    fi
-    case $verdict in
-        login) verdict=info ;;
-        current | update | info | unasked) ;;
-        *) verdict=problem ;;
+            fi
+            ;;
+        *) cmp_verdict=$t_state; cmp_why=$t_reason ;;
     esac
+    case $cmp_verdict in
+        login) cmp_verdict=info ;;
+        current | update | info | unasked) ;;
+        *) cmp_verdict=problem ;;
+    esac
+    if [ "$cmp_verdict" = update ] && [ -z "$cmp_r_created" ]
+    then
+        details "$cmp_api" "$cmp_repo" "$cmp_r_pm"
+        cmp_r_created=$c_created; cmp_r_label=$c_version
+    fi
+}
 
+# "A -> B" when the versions $1 and $2 are both known and differ, else the same for the labels $3
+# and $4, else nothing.
+version_change()
+{
+    if [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]
+    then
+        printf '%s -> %s' "$1" "$2"
+    elif [ -n "$3" ] && [ -n "$4" ] && [ "$3" != "$4" ]
+    then
+        printf '%s -> %s' "$3" "$4"
+    fi
+}
+
+# The images that BuildKit recorded as the base of image $1 (platform $2) when it built it: its
+# provenance attestation, which Docker keeps with the containerd image store and which docker
+# image inspect does not show, read with ctr from containerd's content store (namespace moby).
+# Writes $work/prov.deps, one line per image: the reference as recorded, its full form (empty when
+# pinned to a digest), the digest it was then, its platform. Nothing without an attestation or ctr.
+# A Dockerfile frontend named in "# syntax=" is no base and is left out.
+provenance()
+{
+    : > "$work/prov.deps"
+    command -v ctr >/dev/null 2>&1 || return 0
+    timeout 10 ctr -n moby content get "$1" < /dev/null 2>/dev/null | flatten > "$work/prov.flat" 2>/dev/null || return 0
+    # The image of this platform in the index, and the attestation that refers to it.
+    pv_att=$(LC_ALL=C awk -F '\t' -v want="$2" '
+        BEGIN { split(want, w, "/") }
+        { n = split($1, k, "/") }
+        k[1] != "manifests" || n < 3 { next }
+        { e = k[2]; if (!(e in seen)) { seen[e] = 1; order[++m] = e } }
+        n == 3 && k[3] == "digest" { dg[e] = $2 }
+        n == 4 && k[3] == "platform" { pf[e, k[4]] = $2 }
+        n == 4 && k[3] == "annotations" && k[4] == "vnd.docker.reference.type" { rt[e] = $2 }
+        n == 4 && k[3] == "annotations" && k[4] == "vnd.docker.reference.digest" { rd[e] = $2 }
+        END {
+            own = ""
+            for (x = 1; x <= m; x++) {
+                e = order[x]
+                if (rt[e] == "" && pf[e, "os"] == w[1] && pf[e, "architecture"] == w[2]) { own = dg[e]; break }
+            }
+            if (own == "") exit
+            for (x = 1; x <= m; x++) {
+                e = order[x]
+                if (rt[e] == "attestation-manifest" && rd[e] == own) { print dg[e]; exit }
+            }
+        }' "$work/prov.flat")
+    case $pv_att in
+        sha256:*) ;;
+        *) return 0 ;;
+    esac
+    timeout 10 ctr -n moby content get "$pv_att" < /dev/null 2>/dev/null | flatten > "$work/prov.flat" 2>/dev/null || return 0
+    pv_layers=$(LC_ALL=C awk -F '\t' '
+        { n = split($1, k, "/") }
+        k[1] == "layers" && n == 3 && k[3] == "digest" { dg[k[2]] = $2 }
+        k[1] == "layers" && $1 ~ /\/annotations\/in-toto\.io\/predicate-type$/ && $2 ~ /^https:\/\/slsa\.dev\/provenance\// { want[k[2]] = 1 }
+        END { for (e in want) if (dg[e] ~ /^sha256:/) print dg[e] }' "$work/prov.flat")
+    for pv_layer in $pv_layers
+    do
+        timeout 10 ctr -n moby content get "$pv_layer" < /dev/null 2>/dev/null | flatten > "$work/prov.flat" 2>/dev/null || continue
+        # SLSA provenance v1 (buildDefinition/resolvedDependencies) and v0.2 (materials); an image
+        # is "pkg:docker/<name>@<tag>?platform=<platform>", with "digest=" when it was pinned.
+        LC_ALL=C awk -F '\t' -v us="$us" "$REF_AWK"'
+            function hexv(c) { return index("0123456789abcdef", tolower(c)) - 1 }
+            function decode(s,   r, i, c) {
+                r = ""
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "%" && i + 2 <= length(s) && hexv(substr(s, i + 1, 1)) >= 0 && hexv(substr(s, i + 2, 1)) >= 0) {
+                        r = r sprintf("%c", hexv(substr(s, i + 1, 1)) * 16 + hexv(substr(s, i + 2, 1)))
+                        i += 2
+                    } else r = r c
+                }
+                return r
+            }
+            {
+                p = $1
+                if (p ~ /^predicate\/buildDefinition\/resolvedDependencies\/[0-9]+\//) sub(/^predicate\/buildDefinition\/resolvedDependencies\//, "", p)
+                else if (p ~ /^predicate\/materials\/[0-9]+\//) sub(/^predicate\/materials\//, "", p)
+                else {
+                    if ($1 == "predicate/buildDefinition/externalParameters/request/frontend" || $1 == "predicate/invocation/parameters/frontend") fe = $2
+                    if ($1 == "predicate/buildDefinition/externalParameters/request/args/source" || $1 == "predicate/invocation/parameters/args/source") src = $2
+                    next
+                }
+                split(p, q, "/")
+                e = q[1]
+                if (!(e in seen)) { seen[e] = 1; order[++m] = e }
+                if (q[2] == "uri") uri[e] = $2
+                if (q[2] == "digest" && q[3] == "sha256") dg[e] = "sha256:" $2
+            }
+            END {
+                skip = (fe == "gateway.v0" && src != "") ? canon(src) : ""
+                for (x = 1; x <= m; x++) {
+                    e = order[x]
+                    u = uri[e]
+                    if (index(u, "pkg:docker/") != 1 || dg[e] == "") continue
+                    u = substr(u, 12)
+                    qs = ""
+                    if (index(u, "?") > 0) { qs = substr(u, index(u, "?") + 1); u = substr(u, 1, index(u, "?") - 1) }
+                    name = u; ver = ""
+                    if (index(u, "@") > 0) { name = substr(u, 1, index(u, "@") - 1); ver = decode(substr(u, index(u, "@") + 1)) }
+                    name = decode(name)
+                    pinned = 0; plat = ""; blob = 0
+                    nq = split(qs, qa, "&")
+                    for (j = 1; j <= nq; j++) {
+                        if (qa[j] ~ /^digest=/) pinned = 1
+                        if (qa[j] ~ /^platform=/) plat = decode(substr(qa[j], 10))
+                        if (qa[j] ~ /^ref_type=/) blob = 1
+                    }
+                    if (blob) continue
+                    ref = name (ver != "" ? ":" ver : "")
+                    c = canon(ref)
+                    if (c != "" && c == skip) continue
+                    if (pinned) { ref = ref "@" substr(dg[e], 1, 19); c = "" }
+                    if (plat != "") { np = split(plat, pp, "/"); plat = pp[1] "/" pp[2] "/" (np > 2 ? pp[3] : "") }
+                    if ((ref, dg[e]) in done_) continue
+                    done_[ref, dg[e]] = 1
+                    print ref us c us dg[e] us plat
+                }
+            }' "$work/prov.flat" >> "$work/prov.deps"
+    done
+}
+
+# The bases of the images built here, in $work/bases, one line each: the image's full form, as
+# shown, 1 when a container uses it, where the base is known from (provenance or layers), the
+# base as shown, its full form (empty when pinned), the digest(s) it was built on, its platform,
+# and when the base was built (layers only).
+: > "$work/bases"
+while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created users <&3
+do
+    [ "$here" = 1 ] || continue
+    b_used=0
+    [ -z "$users" ] || b_used=1
+    provenance "$tagid" "$plat"
+    if [ -s "$work/prov.deps" ]
+    then
+        while IFS=$us read -r d_ref d_canon d_digest d_plat <&4
+        do
+            [ -n "$d_ref" ] || continue
+            printf '%s\n' "$canon$us$shown$us$b_used${us}provenance$us$d_ref$us$d_canon$us$d_digest$us${d_plat:-$plat}$us" >> "$work/bases"
+        done 4< "$work/prov.deps"
+    elif [ -n "$lb_canon" ]
+    then
+        printf '%s\n' "$canon$us$shown$us$b_used${us}layers$us$lb_shown$us$lb_canon$us$lb_dig$us$plat$us$lb_created" >> "$work/bases"
+    fi
+done 3< "$work/refs"
+
+# The verdict for image $1 (full form) built here, from its bases: jb_verdict (rebuild, current,
+# info, unasked or problem), jb_why, and for a rebuild jb_title, jb_built and jb_extra.
+judge_built()
+{
+    jb_found=0; jb_title=""; jb_built=""; jb_extra=""; jb_problem=""; jb_unasked=0; jb_info=""
+    jb_pinned=""; jb_checked=0; jb_open=""
+    while IFS=$us read -r jb_c jb_s jb_u jb_src jb_bshown jb_bcanon jb_bdig jb_bplat jb_bcreated <&4
+    do
+        [ "$jb_c" = "$1" ] || continue
+        jb_found=1
+        if [ -z "$jb_bcanon" ]
+        then
+            jb_pinned="${jb_pinned:+$jb_pinned, }$jb_bshown"
+            continue
+        fi
+        jb_checked=1
+        compare_ref "$jb_bcanon" "$jb_bdig" "$jb_bplat"
+        case $cmp_verdict in
+            update)
+                jb_change=$(version_change "$cmp_l_version" "$cmp_r_version" "" "")
+                if [ -z "$jb_title" ]
+                then
+                    jb_title="base image $jb_bshown ${jb_change:-has a newer image}, rebuild"
+                    jb_when=${cmp_l_created:-$jb_bcreated}
+                    jb_built="base image built ${jb_when:-on an unknown date}"
+                    if [ -n "$cmp_r_created" ]
+                    then
+                        jb_built="$jb_built, registry image $cmp_r_created"
+                    fi
+                else
+                    jb_extra="$jb_extra$(printf 'also base image %s %s\n' "$jb_bshown" "${jb_change:-has a newer image}" | wrap_entry '    ')
+"
+                fi
+                ;;
+            current) ;;
+            unasked)
+                jb_unasked=1
+                jb_open="$jb_open$(printf 'base image %s: not asked yet\n' "$jb_bshown" | wrap_entry '    ')
+"
+                ;;
+            info)
+                jb_info=${jb_info:-"base image $jb_bshown: $cmp_why"}
+                jb_open="$jb_open$(printf 'base image %s: %s\n' "$jb_bshown" "$cmp_why" | wrap_entry '    ')
+"
+                ;;
+            *)
+                jb_problem=${jb_problem:-"base image $jb_bshown: $cmp_why"}
+                jb_open="$jb_open$(printf 'base image %s: %s\n' "$jb_bshown" "$cmp_why" | wrap_entry '    ')
+"
+                ;;
+        esac
+    done 4< "$work/bases"
+    # With a rebuild, the bases that could not be checked are named with it.
+    jb_extra="$jb_extra$jb_open"
+    jb_why=""
+    if [ "$jb_found" -eq 0 ]
+    then
+        jb_verdict=info
+        jb_why="built here or loaded from a file, not pulled from a registry; its base image is not known (no build record, and no pulled image whose layers it starts with)"
+    elif [ -n "$jb_title" ]
+    then
+        jb_verdict=rebuild
+    elif [ -n "$jb_problem" ]
+    then
+        jb_verdict=problem; jb_why=$jb_problem
+    elif [ "$jb_unasked" -eq 1 ]
+    then
+        jb_verdict=unasked
+    elif [ -n "$jb_info" ]
+    then
+        jb_verdict=info; jb_why=$jb_info
+    elif [ "$jb_checked" -eq 0 ]
+    then
+        jb_verdict=info; jb_why="built here on a base image pinned to a digest ($jb_pinned)"
+    else
+        jb_verdict=current
+    fi
+}
+
+built_unused_cmds=""
+while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created users <&3
+do
+    [ -n "$canon" ] || continue
+    verdict=""; why=""; title=""; built=""; extra=""
     in_use=0
     stale=0
     if [ -n "$users" ]
@@ -1071,33 +1357,42 @@ do
             *"${gs}1"|*"${gs}1$rs"*) stale=1 ;;
         esac
     fi
-    newer=0
-    [ "$verdict" != update ] || newer=1
-
-    if [ "$verdict" = update ] || [ "$stale" -eq 1 ]
+    # The images built here on this one, and whether a container uses one of them.
+    base_of=$(awk -F "$us" -v c="$canon" '$6 == c && !seen[$2]++ { printf "%s%s", (n++ ? ", " : ""), $2 }' "$work/bases")
+    base_of_used=$(awk -F "$us" -v c="$canon" '$6 == c && $3 == 1 { print 1; exit }' "$work/bases")
+    if [ -z "$tagid" ]
     then
+        verdict=info; why="the image is no longer here"
+    elif [ "$here" = 1 ]
+    then
+        judge_built "$canon"
+        verdict=$jb_verdict; why=$jb_why
+        title=$jb_title; built=$jb_built; extra=$jb_extra
+    else
+        compare_ref "$canon" "$digests" "$plat"
+        verdict=$cmp_verdict; why=$cmp_why
         if [ "$verdict" = update ]
         then
-            n_update=$((n_update + 1))
-            if [ -z "$r_created" ]
-            then
-                details "$api" "$repo" "$r_pm"
-                r_created=$c_created; vr_label=$c_version
-            fi
-            if [ -n "$l_version" ] && [ -n "$r_version" ] && [ "$l_version" != "$r_version" ]
-            then
-                title="$l_version -> $r_version"
-            elif [ -n "$label" ] && [ -n "$vr_label" ] && [ "$label" != "$vr_label" ]
-            then
-                title="$label -> $vr_label"
-            else
-                title="newer image in the registry"
-            fi
+            title=$(version_change "$cmp_l_version" "$cmp_r_version" "$label" "$cmp_r_label")
+            title=${title:-newer image in the registry}
             built="local image built ${created:-on an unknown date}"
-            if [ -n "$r_created" ]
+            if [ -n "$cmp_r_created" ]
             then
-                built="$built, registry image $r_created"
+                built="$built, registry image $cmp_r_created"
             fi
+        fi
+    fi
+    newer=0
+    case $verdict in
+        update) newer=1 ;;
+        rebuild) newer=2 ;;
+    esac
+
+    if [ "$newer" != 0 ] || [ "$stale" -eq 1 ]
+    then
+        if [ "$newer" != 0 ]
+        then
+            n_update=$((n_update + 1))
         else
             n_recreate=$((n_recreate + 1))
             title="newer local image, not yet used by every container"
@@ -1110,17 +1405,41 @@ do
             block="$block$(printf '%s\n' "$built" | wrap '    ')
 "
         fi
+        block="$block$extra"
         if [ "$in_use" -eq 1 ]
         then
             user_lines "$users" "$shown" "$newer"
             blocks_used="$blocks_used$block$u_lines"
+            if [ -n "$base_of" ]
+            then
+                blocks_used="$blocks_used$(printf 'base of %s\n' "$base_of" | wrap_entry '    ')
+"
+            fi
+        elif [ -n "$base_of_used" ]
+        then
+            # The rebuild of an image built on it, which is in use, pulls it (--pull).
+            blocks_used="$blocks_used$block$(printf 'used by no container, base of %s\n' "$base_of" | wrap_entry '    ')
+"
         else
             n_unused=$((n_unused + 1))
-            blocks_unused="$blocks_unused${block}    used by no container
+            if [ -n "$base_of" ]
+            then
+                block="$block$(printf 'used by no container, base of %s (not in use either)\n' "$base_of" | wrap_entry '    ')
 "
-            unused_cmds="$unused_cmds$(command_lines '    ' "docker pull $(shell_word "$shown")")
+            else
+                block="$block    used by no container
+"
+            fi
+            blocks_unused="$blocks_unused$block"
+            if [ "$newer" = 2 ]
+            then
+                built_unused_cmds="$built_unused_cmds$(command_lines '    ' "docker image rm $(shell_word "$shown")")
+"
+            else
+                unused_cmds="$unused_cmds$(command_lines '    ' "docker pull $(shell_word "$shown")")
 $(command_lines '    ' "docker image rm $(shell_word "$shown")")
 "
+            fi
         fi
     fi
     case $verdict in
@@ -1143,8 +1462,9 @@ then
     { printf 'A%s%s%s%s\n' "$us" "$(date +%s)" "$us" "$checked_by"; cat "$work/cache.new"; } | publish "$CACHE"
 fi
 
-# The compose commands, one block per project: pull the services with a newer image, then
-# recreate those and the ones whose container runs an older image than the local one.
+# The compose commands, one block per project: pull the services with a newer image, build the
+# ones built here on a base with a newer image (--pull fetches the base), then recreate those and
+# the ones whose container runs an older image than the local one.
 compose_block=""
 if [ -s "$work/compose" ]
 then
@@ -1154,6 +1474,7 @@ then
         dir=$(awk -F "$us" -v p="$proj" '$1 == p && $2 != "" { print $2; exit }' "$work/compose")
         files=$(awk -F "$us" -v p="$proj" '$1 == p && $3 != "" { print $3; exit }' "$work/compose")
         pulls=$(awk -F "$us" -v p="$proj" '$1 == p && $5 == 1 { print $4 }' "$work/compose" | LC_ALL=C sort -u | tr '\n' ' ')
+        builds=$(awk -F "$us" -v p="$proj" '$1 == p && $5 == 2 { print $4 }' "$work/compose" | LC_ALL=C sort -u | tr '\n' ' ')
         ups=$(awk -F "$us" -v p="$proj" '$1 == p { print $4 }' "$work/compose" | LC_ALL=C sort -u | tr '\n' ' ')
         # -f only where docker compose, started in the directory, would not find the file itself.
         f_opts=""
@@ -1186,6 +1507,11 @@ then
         if [ -n "$pulls" ]
         then
             compose_block="$compose_block$(command_lines '    ' "$compose_cmd -p $proj$f_opts pull ${pulls% }")
+"
+        fi
+        if [ -n "$builds" ]
+        then
+            compose_block="$compose_block$(command_lines '    ' "$compose_cmd -p $proj$f_opts build --pull ${builds% }")
 "
         fi
         compose_block="$compose_block$(command_lines '    ' "$compose_cmd -p $proj$f_opts up -d ${ups% }")
@@ -1226,6 +1552,11 @@ then
     then
         body="$body  pull the images not in use, or remove them:
 $unused_cmds"
+    fi
+    if [ -n "$built_unused_cmds" ]
+    then
+        body="$body  images built here, not in use: rebuild (docker build --pull) or remove
+$built_unused_cmds"
     fi
 elif [ "$n_problem" -gt 0 ]
 then
