@@ -35,7 +35,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /
 
 # Version of the whole repository; it must match the newest section in CHANGELOG.md.
-VERSION="11.1.0"
+VERSION="11.2.0"
 
 CONF=/etc/login-warnings.d
 DIR=/run/login-warnings
@@ -197,10 +197,23 @@ live_section()
     fi
 }
 
+# "<number> <word>", in the color $3 when the number is above 0.
+color_count()
+{
+    if [ "$1" -gt 0 ]
+    then
+        printf '%s%s %s%s' "$3" "$1" "$2" "$reset"
+    else
+        printf '%s %s' "$1" "$2"
+    fi
+}
+
 # One section per enabled check inside a frame, separated by empty lines. Each check writes
 # its own section; a check without a result gets one here. A live check runs now. A newer
-# release gets a section of its own, and the closing line says when the latest release was
-# checked.
+# release gets a section of its own. Above the closing line, which says when the latest release
+# was checked, a line counts the checks by the color their section starts with, so that the
+# state is seen at the end of the display even when the sections have scrolled out of a small
+# window.
 show()
 {
     names=$(enabled)
@@ -208,8 +221,14 @@ show()
     then
         return 0
     fi
+    red=$(printf '\033[38;5;196m')
     orange=$(printf '\033[38;5;208m')
+    green=$(printf '\033[32m')
     reset=$(printf '\033[0m')
+    n_red=0
+    n_orange=0
+    n_green=0
+    n_other=0
     latest_version=""
     latest_checked=""
     if [ -f "$LATEST" ]
@@ -234,20 +253,35 @@ show()
         first=0
         if is_live "$name"
         then
-            live_section "$name"
+            section=$(live_section "$name")
         elif [ -f "$DIR/$name" ] && [ -s "$DIR/$name" ]
         then
-            cat "$DIR/$name"
+            section=$(cat "$DIR/$name")
         else
-            printf '%s%s: NO RESULT\n  no result since boot (%s)\n  run: %s%s\n' \
-                "$orange" "$name" "$(boot_time)" "$(head -n 1 "$CONF/$name")" "$reset"
+            section=$(printf '%s%s: NO RESULT\n  no result since boot (%s)\n  run: %s%s\n' \
+                "$orange" "$name" "$(boot_time)" "$(head -n 1 "$CONF/$name")" "$reset")
         fi
+        printf '%s\n' "$section"
+        # A section has one color, and its first line starts with it.
+        case $section in
+            "$red"*) n_red=$((n_red + 1)) ;;
+            "$orange"*) n_orange=$((n_orange + 1)) ;;
+            "$green"*) n_green=$((n_green + 1)) ;;
+            *) n_other=$((n_other + 1)) ;;
+        esac
     done
     if [ -n "$latest_version" ] && newer "$latest_version" "$VERSION"
     then
         echo
         printf '%slogin-warnings: v%s available\n  installed: v%s\n  update: login-warnings update%s\n' \
             "$orange" "$latest_version" "$VERSION" "$reset"
+    fi
+    echo
+    printf 'Checks: %s, %s, %s' "$(color_count "$n_green" green "$green")" \
+        "$(color_count "$n_orange" orange "$orange")" "$(color_count "$n_red" red "$red")"
+    if [ "$n_other" -gt 0 ]
+    then
+        printf ', %s other' "$n_other"
     fi
     echo
     if [ -n "$latest_checked" ]

@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.2.0] - 2026-12-18
+
+### Added
+
+- The display ends with a line that counts the checks by the color of their section, right
+  above the closing line: `Checks: 7 green, 1 orange, 1 red`, each number in its color when it is
+  above 0 (a section without one of the three colors adds `, <n> other`). In a small window the
+  first sections scroll out of sight; this line still says whether something is red or orange.
+  A check without a result and a live check that fails count as orange, as their sections are;
+  the section about a newer login-warnings release is no check and is not counted.
+
 ## [11.1.0] - 2026-12-18
 
 ### Added

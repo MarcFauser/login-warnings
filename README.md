@@ -13,7 +13,7 @@ when it is urgent, such as a security fix that is not installed or not yet runni
 that has failed.
 
 ```
------ login-warnings v9.0.0 --------------------------------------------
+----- login-warnings v11.2.0 -------------------------------------------
 Package updates: none
   lists from 2026-12-15 02:35:51 +01:00 (0 min ago)
   checked 2026-12-15 02:35:52 +01:00 (after apt update)
@@ -34,13 +34,17 @@ SSH password login: OFF
   checked 2026-12-15 02:35:55 +01:00 (after apt update)
   check again: ssh-password-check
 
+Checks: 4 green, 0 orange, 0 red
 ----- latest release checked 2026-12-15 02:35:55 +01:00 ----------------
 ```
 
 Each server shows only the checks that fit it (see [Choosing the checks](#choosing-the-checks)):
 this one has no PostgreSQL, no ZFS volumes, no Node.js from nvm, no fwupd and no Docker.
 
-Every line stays below 80 columns, so nothing wraps in a normal terminal window.
+Every line stays below 80 columns, so nothing wraps in a normal terminal window. The line above
+the closing one counts the checks by the color of their section, each number in its color when
+it is above 0: in a small window, where the first sections have scrolled out of sight, it still
+says whether something is red or orange.
 
 Nine checks:
 
@@ -66,7 +70,7 @@ Nine checks:
 | `/etc/systemd/system/login-warnings-zvol-repair.service` | Re-triggers udev at boot for ZFS volumes without a link in `/dev/zvol`, before Proxmox VE starts its guests. Enabled where ZFS is installed; runs only while `zvol-links` is switched on. |
 | `/etc/dpkg/dpkg.cfg.d/login-warnings` | Runs every enabled check after every dpkg run (`post-invoke`). |
 | `/etc/apt/apt.conf.d/80login-warnings` | Refreshes the package lists once a day and runs every enabled check after every apt update. |
-| `/etc/profile.d/login-warnings.sh` | Runs `login-warnings show` in interactive login shells: in every terminal window, for every user, and never in scripts or file transfers. `show` puts the sections of all enabled checks into one frame. |
+| `/etc/profile.d/login-warnings.sh` | Runs `login-warnings show` in interactive login shells: in every terminal window, for every user, and never in scripts or file transfers. `show` puts the sections of all enabled checks into one frame and counts them by color at its end. |
 | `/usr/local/sbin/apt-updates-check` | The `apt-updates` check; writes `/run/login-warnings/apt-updates`. |
 | `/usr/local/sbin/ssh-password-check` | The `ssh-password` check; writes `/run/login-warnings/ssh-password`. |
 | `/usr/local/sbin/pg-collation-check` | The `pg-collation` check; writes `/run/login-warnings/pg-collation`. |
@@ -1067,7 +1071,7 @@ top, a newer release in an orange section, and at the bottom when the latest rel
 checked:
 
 ```
------ login-warnings v8.1.0 --------------------------------------------
+----- login-warnings v11.2.0 -------------------------------------------
 Package updates: none
   lists from 2026-12-11 19:56:24 +01:00 (24 h ago)
   checked 2026-12-12 20:52:51 +01:00 (by hand)
@@ -1078,10 +1082,11 @@ Restart needed: none
   checked 2026-12-12 20:52:53 +01:00 (by hand)
   check again: restart-check
 
-login-warnings: v8.2.0 available
-  installed: v8.1.0
+login-warnings: v11.3.0 available
+  installed: v11.2.0
   update: login-warnings update
 
+Checks: 2 green, 0 orange, 0 red
 ----- latest release checked 2026-12-12 20:52:53 +01:00 ----------------
 ```
 

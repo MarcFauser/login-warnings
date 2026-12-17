@@ -1338,3 +1338,27 @@ caught. On the host with the builds: both listed for a rebuild, base 8.4.28 -> 8
 8.5.13 -> 8.5.14, read from their attestations; the other two hosts unchanged.
 
 Version 11.1.0: an addition to the new check.
+
+## 2026-12-18 - 11.2.0: the count at the end of the display
+
+With nine checks the display has grown long, and the user noticed that in a small terminal
+window the red sections had scrolled out of sight before the prompt appeared. He asked for a
+line at the end with how many checks are green, orange and red, each in its color, red and
+orange only when there are any.
+
+The line sits right above the closing frame line, so that the last two lines a login shows are
+the count and the frame. Every section has one color and starts with it (the rule for adding a
+check), so `show` keeps each section in a variable and counts it by its first characters: red
+196, orange 208 and green from the 256-color palette, the codes all checks use. A check without
+a result and a live check that fails are written orange by `show` itself and count as such; a
+section in none of the three colors (a check of one's own) is named as "other" instead of being
+left out of the sum. The section about a newer release of login-warnings is no check and does
+not count. Green follows the same rule as the other two: a "0 green" in green would draw the eye
+to a number that says nothing is in order.
+
+Tested with six states against fake registrations, results and a live check (also one that does
+not answer); the rest of the display had to stay byte for byte that of 11.1.0. Eight copies with
+one mistake each fail there. Shown read-only on three hosts with their real results: the count
+matched the sections each time.
+
+Version 11.2.0: a small addition.
