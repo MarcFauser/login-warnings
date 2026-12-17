@@ -543,7 +543,20 @@ the boot loader starts next:
   title, with `>` into a submenu, and its `linux` line names the kernel. A pin of
   `proxmox-boot-tool` reaches GRUB as `GRUB_DEFAULT` and is named as such.
 - Where `proxmox-boot-tool` keeps the kernels on ESPs (`/etc/kernel/proxmox-boot-uuids`), its pin
-  for the next boot, else its pin. Without a pin, which kernel boots next is not read.
+  for the next boot, else its pin. Without a pin, `proxmox-boot-tool` (`proxmox-kernel-helper`
+  9.2.3) puts the two newest kernels on its ESPs among others and leaves the boot loader there at
+  its default: systemd-boot's `loader.conf` says `default proxmox-*`, which starts the newest
+  entry, and GRUB's `grub.cfg` on the ESPs is written by `update-grub` with `GRUB_DEFAULT`, whose
+  entry 0 is the newest kernel. The ESPs are not mounted, so the check reads what the boot loader
+  reported at boot: `LoaderInfo` names systemd-boot (or GRUB; behind shim it is not set), and
+  systemd-boot keeps an entry set with `bootctl set-oneshot` or `set-default` in
+  `LoaderEntryOneShot` and `LoaderEntryDefault`, which then counts. For GRUB it reads
+  `GRUB_DEFAULT` from `/etc/default/grub` and `/etc/default/grub.d/*.cfg`: with `0` (or none) the
+  newest kernel boots next, with anything else (`saved`, an entry) it is not known, as the saved
+  entry lies on the ESPs. `/boot/grub/grub.cfg` does not count there, GRUB does not read it.
+  Measured on two Proxmox VE 9 hosts (2026-12-17): systemd-boot had chosen the newest entry at the
+  last boot (`LoaderEntrySelected`), and the `grub.cfg` on the other host's ESP had default `0`
+  with the newest kernel first.
 
 When a reboot starts another kernel than the running one, the section names it (`Restart needed:
 kernel`), with the rest of what needs a restart, which a reboot covers too. A boot loader set to
@@ -576,9 +589,10 @@ And `wireguard-tools` recommends the module: naming it on the purge command line
 `Restart needed: kernel` for good, as no reboot of the container could start that kernel.
 
 Not seen: scripts of interpreters (Python, Perl) whose modules changed, a file that is changed in
-place instead of replaced, and what systemd-boot starts where `proxmox-boot-tool` does not manage
-it. The result is the state when the check last ran: after restarting something by hand, run
-`restart-check`.
+place instead of replaced, what systemd-boot starts where `proxmox-boot-tool` does not manage it,
+and an ESP that `proxmox-boot-tool` has not brought up to date (`proxmox-boot-tool status` shows
+the kernels on each). The result is the state when the check last ran: after restarting
+something by hand, run `restart-check`.
 
 | State | Section |
 | --- | --- |
@@ -620,8 +634,9 @@ measured:
 
 A kernel that only a reboot starts makes the flag right, whatever it names. Not judged: any other
 package (firmware, microcode and the like), a kernel package when it is not known which kernel
-boots next, the running release on a system whose kernel build is not read (not x86), and a flag
-without a package list. A flag turns the section orange.
+boots next (on a `proxmox-boot-tool` host with a GRUB default other than 0, see above), the running
+release on a system whose kernel build is not read (not x86), and a flag without a package list.
+A flag turns the section orange.
 
 ```text
 Restart needed: none

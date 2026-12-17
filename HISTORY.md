@@ -1216,3 +1216,41 @@ equal to `JSON::PP` on its three real answers (55 KB), the results of the other 
 
 Version 10.0.0: a new check. The list age from fwupd's answer and the 30 days came as 10.0.1 the
 same night, before either version was published.
+
+## 2026-12-17 - 10.1.0: the next kernel on proxmox-boot-tool hosts without a pin
+
+The first display of 10.0.1 on the Proxmox VE host with the dbx update showed, beside it, a reboot
+flag "not judged: which kernel boots next is not known", and the user asked why the section did
+not offer `restart-check --clear-reboot-flag`. The flag came from Proxmox VE's kernel hook, set two
+days before when an update of the older 7.0 kernel series arrived while 7.3.8 ran; it was wrong,
+and three other Proxmox VE hosts had the same one. The check offers the command only for a flag it
+judged wrong, and on hosts where `proxmox-boot-tool` keeps the kernels on ESPs it read nothing but
+the pins: the ESPs are not mounted, so it did not know which kernel boots next.
+
+`proxmox-kernel-helper` 9.2.3, read on the host, decides it. Its `zz-proxmox-boot` puts the two
+newest kernels (and the running one, a series' newest, pinned and manual ones) on each ESP and
+then sets the boot loader there: for systemd-boot `default proxmox-*` in `loader.conf`, or the pin's
+entry; for GRUB it removes the pin snippet in `/etc/default/grub.d` and runs `update-grub` with
+the ESP bound to `/boot`, so `GRUB_DEFAULT` decides as anywhere. Measured on six hosts: two run
+`proxmox-boot-tool`, one with GRUB behind shim (`GRUB_DEFAULT=0`, the ESP's `grub.cfg` with the
+newest kernel as entry 0, read from a read-only mount another session had made) and one with
+systemd-boot (`LoaderInfo` "systemd-boot 257.13", `loader.conf` `default proxmox-*` read from a
+read-only mount in a private namespace, and `LoaderEntrySelected` naming the newest entry at the
+last boot); the other four boot GRUB from `/boot/efi` or legacy BIOS, where the check reads
+`grub.cfg` already. GRUB without shim names itself in `LoaderInfo` too ("GRUB 2.12-9+pmx4").
+
+So the check does not mount anything. It reads `LoaderInfo` to tell systemd-boot from GRUB, takes
+an entry that `bootctl` set as one-shot or default, else the newest kernel; for GRUB it takes the
+newest kernel when `GRUB_DEFAULT` is 0 in `/etc/default/grub` and `grub.d` (or unset), and stays
+with "not known" for anything else, since the saved entry lies on the ESP. efivarfs cannot seek,
+which the first measurement ran into with `tail -c +5` on the file; the check reads it whole.
+
+Tested with 12 new states against fake EFI variables in the format read on the two hosts and fake
+GRUB settings (`saved`, `0`, quoted, overridden in `grub.d`, missing; systemd-boot alone, with a
+one-shot entry, a default entry, an entry that is no Proxmox kernel and one of a removed kernel;
+the flag on both kinds of host, also cleared). Nine new copies with one mistake each fail there.
+On the two hosts and a third without `proxmox-boot-tool`, from a temporary folder with its own
+result folder: "wrong" with the command where it had been "not judged", the third unchanged, the
+flags untouched.
+
+Version 10.1.0: the check judges more than before, a small addition.

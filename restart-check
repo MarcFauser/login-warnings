@@ -31,7 +31,9 @@
 # boot loader is set to, which need not be the newest. The check compares the running kernel
 # (uname -r) with the kernel images in /boot and with what GRUB starts next (next_entry, else
 # its default, else saved_entry, resolved in grub.cfg to the entry's linux line), or, where
-# proxmox-boot-tool keeps the kernels on ESPs, with its pin. A boot loader set to an older
+# proxmox-boot-tool keeps the kernels on ESPs, with its pin; without a pin there, with the newest
+# kernel, which systemd-boot (unless bootctl set another entry) and GRUB with GRUB_DEFAULT=0 start
+# on those ESPs; with another GRUB_DEFAULT it is not known. A boot loader set to an older
 # kernel than the newest is a warning of its own. On x86 it also reads the version string in
 # the image of the running release, as needrestart does: a kernel rebuilt under the same name
 # (a Debian security update) runs only after a reboot as well. A container runs its host's
@@ -72,6 +74,12 @@ BOOT=/boot
 GRUB_CFG=/boot/grub/grub.cfg
 GRUB_ENV=/boot/grub/grubenv
 KERNEL_ETC=/etc/kernel
+# GRUB's settings (grub, grub.d/*.cfg), which proxmox-boot-tool's update-grub also applies to the
+# GRUB config on its ESPs.
+GRUB_DEFAULTS=/etc/default
+# The boot loader's own report: systemd-boot and GRUB name themselves in LoaderInfo, and
+# systemd-boot keeps its one-shot and default entries there.
+EFIVARS=/sys/firmware/efi/efivars
 # The reboot flag; its package list is the same name with .pkgs.
 REBOOT_FLAG=/run/reboot-required
 
@@ -402,6 +410,26 @@ grub_entry_kernel()
         }' "$GRUB_CFG"
 }
 
+# A text variable of the Boot Loader Interface ($1, e.g. LoaderInfo), empty when it is not set:
+# 4 bytes of attributes, then UTF-16LE, read as ASCII. efivarfs cannot seek, so it is read whole.
+loader_var()
+{
+    if [ -r "$EFIVARS/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" ]
+    then
+        cat "$EFIVARS/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" 2>/dev/null | tail -c +5 | tr -d '\000'
+    fi
+}
+
+# GRUB_DEFAULT as update-grub reads it: /etc/default/grub, then grub.d/*.cfg, the last assignment
+# winning, quotes removed; "0" when none sets it, as in grub-mkconfig.
+grub_default()
+{
+    for f in "$GRUB_DEFAULTS/grub" "$GRUB_DEFAULTS"/grub.d/*.cfg
+    do
+        [ -f "$f" ] && sed -n 's/^[[:space:]]*GRUB_DEFAULT=//p' "$f"
+    done | sed -n '$p' | sed "s/^[\"']//; s/[\"'][[:space:]]*\$//; s/[[:space:]]*\$//" | grep . || echo 0
+}
+
 # The kernels installed: images in /boot of 1 MB or more, as needrestart counts them.
 running=$(uname -r)
 kernels=$(for f in "$BOOT"/vmlinuz-* "$BOOT"/vmlinux-*
@@ -450,6 +478,45 @@ then
         then
             next_kernel=$(sed -n 1p "$KERNEL_ETC/proxmox-boot-pin")
             next_from="pinned with proxmox-boot-tool"
+        else
+            # Without a pin, proxmox-boot-tool (proxmox-kernel-helper 9.2.3) puts the two newest
+            # kernels on its ESPs among others, and sets the boot loader there to its default:
+            # systemd-boot's loader.conf to "default proxmox-*", which picks the newest entry, and
+            # GRUB to GRUB_DEFAULT through update-grub, whose entry 0 is the newest kernel. The ESPs
+            # are not mounted, so this is read from what the boot loader reported at boot
+            # (LoaderInfo; shim leaves it unset in front of GRUB) and from GRUB's settings.
+            case $(loader_var LoaderInfo) in
+                systemd-boot*)
+                    entry=$(loader_var LoaderEntryOneShot)
+                    next_from="systemd-boot's one-shot entry, bootctl set-oneshot"
+                    if [ -z "$entry" ]
+                    then
+                        entry=$(loader_var LoaderEntryDefault)
+                        next_from="systemd-boot's default entry, bootctl set-default"
+                    fi
+                    if [ -z "$entry" ]
+                    then
+                        next_kernel=$newest
+                        next_from="systemd-boot's default proxmox-* on the ESPs of proxmox-boot-tool: the newest kernel"
+                    else
+                        case $entry in
+                            proxmox-*.conf) next_kernel=${entry#proxmox-}; next_kernel=${next_kernel%.conf} ;;
+                        esac
+                        # An entry of a kernel that is gone: systemd-boot falls back to another.
+                        if ! printf '%s\n' "$kernels" | grep -xF -- "$next_kernel" >/dev/null
+                        then
+                            next_kernel=""
+                        fi
+                    fi
+                    ;;
+                *)
+                    if [ "$(grub_default)" = 0 ]
+                    then
+                        next_kernel=$newest
+                        next_from="GRUB default 0 on the ESPs of proxmox-boot-tool: the newest kernel"
+                    fi
+                    ;;
+            esac
         fi
     elif [ -r "$GRUB_CFG" ]
     then

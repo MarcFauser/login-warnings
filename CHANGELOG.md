@@ -4,6 +4,20 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [10.1.0] - 2026-12-17
+
+### Added
+
+- `restart` tells which kernel boots next on a host where `proxmox-boot-tool` keeps the kernels
+  on ESPs without a pin; until now it said "which one boots next is not known" there, so a reboot
+  flag that Proxmox VE's kernel hook had set for an older kernel stayed "not judged" and the
+  section offered no `restart-check --clear-reboot-flag`. Without a pin the boot loader on those
+  ESPs starts the newest kernel: systemd-boot (`default proxmox-*`) unless `bootctl` set a
+  one-shot or default entry, which counts then, and GRUB when `GRUB_DEFAULT` is 0. The check reads
+  this without mounting an ESP, from the boot loader's EFI variables (`LoaderInfo`,
+  `LoaderEntryOneShot`, `LoaderEntryDefault`) and from `/etc/default/grub` and its `grub.d`; with
+  another `GRUB_DEFAULT` it stays not known.
+
 ## [10.0.1] - 2026-12-17
 
 ### Fixed
