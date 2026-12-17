@@ -4,6 +4,34 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.0.0] - 2026-12-18
+
+### Added
+
+- New check `docker-updates`, registered where Docker is installed: the Docker images whose
+  registry has a newer image for the tag, used by a container or not (an unused one is marked
+  "used by no container", with `docker pull` and `docker image rm` for it), and containers that
+  still run an older image than their tag (pulled, but not recreated). Each with its versions (from
+  the image annotations or labels, when both sides name one) or build dates, the containers that
+  use it, and the commands: for a Docker Compose project `docker compose -p <project> pull` and
+  `up -d` for exactly the services concerned, run in the project directory (with `-f` where compose
+  would not find the file itself; `docker-compose` where the plugin is missing), for other
+  containers `docker pull` and a note to recreate them. Orange for updates and for images it could
+  not check (registry not reachable, pull limit, tag gone, an error), green when everything is
+  current; images built on the host, containers created from a digest or an image ID and registries
+  that want a login are listed as not checked.
+- It compares the way `docker pull` resolves a tag, anonymously: a HEAD request for the tag's
+  digest (Docker Hub does not count it as a pull), and when the digest moved, the image of this
+  host's platform on both sides, so a new index that leaves this platform's image unchanged is no
+  update. The local side goes through the digest the image was pulled as, which works with both
+  image stores (containerd and the older graph drivers, where Docker 26 has no platform
+  descriptor). What a digest holds never changes and is kept in
+  `/var/cache/login-warnings/docker-updates`, so a GET (which Docker Hub counts) happens once per
+  new digest. The registries are asked after apt update and by hand, within 80 seconds; at boot
+  and after dpkg the check compares with their last answers and says when they were given.
+- Needs `curl` or GNU `wget`; registry answers are read with the JSON reader in awk that
+  `firmware-updates` uses.
+
 ## [10.1.0] - 2026-12-17
 
 ### Added

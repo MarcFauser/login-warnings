@@ -1254,3 +1254,50 @@ result folder: "wrong" with the command where it had been "not judged", the thir
 flags untouched.
 
 Version 10.1.0: the check judges more than before, a small addition.
+
+## 2026-12-18 - 11.0.0: Docker images with a newer version in their registry
+
+PatchMon reported three Docker images with updates on the host it runs on, and the question was
+whether login-warnings could find them as well. PatchMon's agent (read in its source,
+`internal/integrations/docker`) asks each registry for the tag's digest with a HEAD request,
+fetches an anonymous token when the registry asks for one, and compares the answer with the
+image's local `RepoDigests`; it does this for every tagged image, used or not.
+
+Measured on that host (Docker CE 29.10, the containerd image store), the index digest is not
+enough. postgres:18 had been pulled twice, five days apart; the index had moved in between, but
+the amd64 image in it was the same. With the containerd store an image's ID is its index digest,
+so the two pulls are two IDs for one image, and a comparison at index level would have reported
+an update, and a container to recreate, where `docker compose pull` would change nothing. The
+check therefore follows a moved digest down to the image for the host's platform on both sides.
+
+The first design left unused images out. The user disagreed: an image that is outdated stays
+outdated whether a container uses it or not, so it is listed, marked as not in use, with the
+command to pull it and the one to remove it.
+
+The second store had to be measured too, on a host with Debian 13's own `docker.io` 26.1.5 and
+overlay2. There an image's ID is its configuration digest, `RepoDigests` holds the digest it was
+pulled as (the index for postgres, the manifest for a single-platform image), and neither the
+platform descriptor nor `docker image inspect --platform` exists; Go templates on
+`docker image inspect` failed on both versions for fields that are missing or typed differently.
+So the check reads `docker image inspect`'s JSON with the awk reader of `firmware-updates`, and
+resolves the local side through the digest it was pulled as, by asking the registry what that
+digest holds for the platform. On Docker Hub a HEAD is free and a GET counts against the pull
+limit; what a digest holds never changes, so those answers are kept, and a GET happens once per
+new digest. Two pulls of one image under two indexes are told apart from a real older image by
+what docker reports about it (build time, layers, configuration), without asking a registry.
+
+With the containerd store, an image that docker compose built also has a digest, and Docker Hub
+answers a question about it like one about a private image. Compose labels the images it builds;
+such a label on a name without registry or namespace, which on Docker Hub only official images
+have, marks it as built on the host, and the registry is not asked.
+
+The registries are asked after apt update and by hand, like the latest release of login-warnings
+itself; at boot and after dpkg the check uses their last answers. Tested with 27 states against
+a fake docker and a fake registry that behaves like Docker Hub (401 with a Bearer challenge, an
+anonymous token per repository, manifests by tag and by digest, blobs), with postgres:19's real
+index and a real manifest among the fixtures; 24 copies with one mistake each fail there. Then
+from a temporary folder on the three hosts: the three updates PatchMon reports on the first
+(postgres, redis, the unused guacd), a .NET runtime and two unused PHP base images on the second,
+everything current on the third, also with GNU `wget` instead of `curl`; 2 to 8 seconds each.
+
+Version 11.0.0: a new check.

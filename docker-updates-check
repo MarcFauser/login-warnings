@@ -1,0 +1,1259 @@
+#!/bin/sh
+# docker-updates-check
+#
+# Reports the Docker images that have a newer version in their registry and writes the result to
+# /run/login-warnings/docker-updates; login-warnings shows that file in every interactive login
+# shell, as one section of its display. It looks at every tagged image and at the image of every
+# container: an image with a newer version in the registry is listed whether a container uses it
+# or not (an unused one is marked as such), and so is a container that still runs an older image
+# than its tag points to (pulled, but not recreated). For a container of a Docker Compose project
+# it shows the compose commands that update it; otherwise docker pull. Orange for updates and for
+# images it could not check, green when everything is current. A failed check shows CHECK FAILED
+# in orange with the last successful result (kept in /run/login-warnings/.docker-updates.last).
+#
+# How it compares: the registry is asked for the tag's digest (a HEAD request, which Docker Hub
+# does not count as a pull), the same way docker pull would resolve it, without credentials: an
+# image that needs a login is reported as not checked. A tag can point to an index of images for
+# several platforms; a new index may leave this host's platform untouched, so a moved digest is
+# followed down to the image of this host's platform (os, architecture, variant) on both sides,
+# the local one through the digest it was pulled as. That needs a GET of the index, which Docker
+# Hub does count; it happens only when a digest moved, and since content behind a digest never
+# changes, the answer is kept in /var/cache/login-warnings/docker-updates. The registries are
+# asked after every apt update and when the check runs by hand; at boot and after a dpkg run it
+# compares with their last answers, so a login never waits for the network.
+#
+# Images built on this host (no registry digest), and containers created from a digest or an
+# image ID, are listed as not checked. Registry answers are JSON; a small JSON reader in awk reads
+# them, so the check needs no more than docker, curl or GNU wget, and what every Debian has.
+#
+# Usage: docker-updates-check [--quiet] [--trigger boot|dpkg|apt|manual]
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+cd /
+
+DIR=/run/login-warnings
+FILE=$DIR/docker-updates
+# Hidden from the login display: the last successful result.
+LAST=$DIR/.docker-updates.last
+# The registries' last answers (see above).
+CACHE=/var/cache/login-warnings/docker-updates
+# Seconds for all registry questions together, well within the 120 that login-warnings gives a
+# check; what is not asked by then is reported as not checked.
+TIME_BUDGET=80
+# Seconds for one registry request.
+NET_TIMEOUT=10
+# Seconds a docker command gets.
+DOCKER_WAIT=60
+ACCEPT_ANY='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+ACCEPT_MANIFEST='application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+usage()
+{
+    echo "Usage: docker-updates-check [--quiet] [--trigger boot|dpkg|apt|manual]" >&2
+    exit 2
+}
+
+quiet=0
+trigger=manual
+while [ $# -gt 0 ]
+do
+    case $1 in
+        --quiet) quiet=1 ;;
+        --trigger) shift; trigger=${1:-} ;;
+        *) usage ;;
+    esac
+    shift
+done
+
+case $trigger in
+    boot) checked_by="at boot"; asking=0 ;;
+    dpkg) checked_by="after a package change"; asking=0 ;;
+    apt) checked_by="after apt update"; asking=1 ;;
+    manual) checked_by="by hand"; asking=1 ;;
+    *) usage ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]
+then
+    echo "Please run as root." >&2
+    exit 1
+fi
+
+mkdir -p -m 0755 "$DIR"
+checked_at=$(date '+%Y-%m-%d %H:%M:%S %:z')
+
+# Orange (index 208 of the 256-color palette) for updates and problems, green for the all-clear.
+orange=$(printf '\033[38;5;208m')
+green=$(printf '\033[32m')
+reset=$(printf '\033[0m')
+
+# Field separators that never occur in the values: unit, record and group separator.
+us=$(printf '\037')
+rs=$(printf '\036')
+gs=$(printf '\035')
+
+# Writes stdin next to the target and renames it, so a reader never sees a half-written file.
+publish()
+{
+    cat > "$1.tmp.$$"
+    chmod 0644 "$1.tmp.$$"
+    mv -f "$1.tmp.$$" "$1"
+}
+
+# Text wrapped at word boundaries and indented by the given prefix, so that every line stays below
+# 80 columns, also in the last successful result that a failed check repeats with four more
+# columns of indentation.
+wrap()
+{
+    fold -s -w $((75 - ${#1})) | sed 's/ *$//' | sed "s/^/$1/"
+}
+
+# The same for an entry of a list: its second and further lines indented by two more columns, so
+# that the next entry is seen to begin.
+wrap_entry()
+{
+    fold -s -w $((73 - ${#1})) | sed 's/ *$//' | sed -e "1s/^/$1/" -e "1!s/^/$1  /"
+}
+
+# A command, indented by $1 and broken at spaces into lines of at most 75 columns, each but the
+# last ending in " \" and the following ones indented by two more columns.
+command_lines()
+{
+    printf '%s\n' "$2" | awk -v ind="$1" '{
+        n = split($0, w, " ")
+        line = ind w[1]
+        for (i = 2; i <= n; i++) {
+            if (length(line) + 1 + length(w[i]) + 2 > 75) { print line " \\"; line = ind "  " w[i] }
+            else line = line " " w[i]
+        }
+        print line
+    }'
+}
+
+# The word, quoted for a shell when it holds anything but harmless characters.
+shell_word()
+{
+    case $1 in
+        *[!A-Za-z0-9_./:@%+=,-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+        '') printf "''" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+show()
+{
+    if [ "$quiet" -eq 0 ]
+    then
+        cat "$FILE"
+    fi
+}
+
+footer="  checked $checked_at ($checked_by)
+  check again: docker-updates-check"
+
+# Writes CHECK FAILED with the reason (already indented) and the last successful result.
+fail()
+{
+    if [ -s "$LAST" ]
+    then
+        last="  last successful check:
+$(sed 's/^/    /' "$LAST")"
+    else
+        last="  no successful check since boot"
+    fi
+    printf '%sDocker image updates: CHECK FAILED\n%s\n%s\n%s%s\n' \
+        "$orange" "$1" "$footer" "$last" "$reset" | publish "$FILE"
+    echo "docker-updates-check: $(printf '%s\n' "$1" | sed -n 1p | sed 's/^ *//')" >&2
+    show
+    exit 1
+}
+
+# Said instead of an all-clear over nothing.
+nothing_checked()
+{
+    printf '%sDocker image updates: NOTHING CHECKED\n%s\n%s%s\n' "$orange" "$1" "$footer" "$reset" | publish "$FILE"
+    publish "$LAST" < "$FILE"
+    show
+    exit 0
+}
+
+if ! command -v docker >/dev/null 2>&1
+then
+    nothing_checked "  Docker is not installed (docker)
+  switch the check off: login-warnings disable docker-updates"
+fi
+if command -v curl >/dev/null 2>&1
+then
+    client=curl
+elif wget --version 2>/dev/null | grep -q '^GNU Wget'
+then
+    client=wget
+else
+    nothing_checked "  neither curl nor GNU wget is installed, so no registry can be asked
+  install one: apt install curl"
+fi
+
+work=$(mktemp -d "$DIR/.docker-updates.XXXXXX") || fail "  could not create a work directory in $DIR"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# Runs a docker command with a time limit; its error output goes to $work/docker.err.
+dock()
+{
+    timeout "$DOCKER_WAIT" docker "$@" 2>"$work/docker.err"
+}
+
+docker_failed()
+{
+    d_err=$(grep . "$work/docker.err" | sed -n 1p)
+    fail "$(printf 'docker %s failed: %s\n' "$1" "${d_err:-no message}" | wrap '  ')"
+}
+
+dock info --format '{{.ServerVersion}}' >/dev/null || docker_failed info
+
+# Reads one JSON object on stdin and prints one line per value: its path (the keys and array
+# indexes, joined by "/"), a tab, and the value; "{" or "[" for an object or an array, so that an
+# empty one is seen as well. Strings are unescaped (\uXXXX into UTF-8); escaped tabs, line breaks
+# and other control characters become spaces, so a value stays on its line. Anything that is not
+# JSON, also a raw control character in a string, ends it with the reason on stderr and exit
+# status 3. LC_ALL=C: awk works on bytes, and UTF-8 passes through unchanged. (The same reader as
+# in firmware-updates-check.)
+flatten()
+{
+    LC_ALL=C awk '
+        function fail(m) { printf "not valid JSON: %s at byte %d\n", m, p > "/dev/stderr"; exit 3 }
+        function path(   i, r) { r = key[1]; for (i = 2; i <= d; i++) r = r "/" key[i]; return r }
+        function hexval(h,   i, x, v) {
+            if (length(h) != 4) return -1
+            v = 0
+            for (i = 1; i <= 4; i++) {
+                x = index("0123456789abcdef", tolower(substr(h, i, 1)))
+                if (x == 0) return -1
+                v = v * 16 + x - 1
+            }
+            return v
+        }
+        function utf8(c) {
+            if (c < 32) return " "
+            if (c < 128) return sprintf("%c", c)
+            if (c < 2048) return sprintf("%c%c", 192 + int(c / 64), 128 + c % 64)
+            # A surrogate half on its own is not a character; pairs are not combined here.
+            if (c >= 55296 && c <= 57343) return "?"
+            return sprintf("%c%c%c", 224 + int(c / 4096), 128 + int(c / 64) % 64, 128 + c % 64)
+        }
+        # The string that starts at p; leaves p behind its closing quote.
+        function str(   r, c, v) {
+            p++
+            r = ""
+            while (p <= n) {
+                c = substr(s, p, 1)
+                if (c == "\"") { p++; return r }
+                if (c == "\\") {
+                    c = substr(s, p + 1, 1)
+                    if (c == "u") {
+                        v = hexval(substr(s, p + 2, 4))
+                        if (v < 0) fail("a bad \\u escape")
+                        r = r utf8(v)
+                        p += 6
+                        continue
+                    }
+                    if (c == "\"" || c == "\\" || c == "/") r = r c
+                    else if (c != "" && index("bfnrt", c) > 0) r = r " "
+                    else fail("a bad escape")
+                    p += 2
+                    continue
+                }
+                if (c < " ") fail("a control character in a string")
+                r = r c
+                p++
+            }
+            fail("a string without its end")
+        }
+        { s = s $0 "\n" }
+        END {
+            n = length(s); p = 1; d = 0; state = "value"; done = 0
+            while (p <= n) {
+                c = substr(s, p, 1)
+                if (c == " " || c == "\t" || c == "\n" || c == "\r") { p++; continue }
+                if (done) fail("text after the end")
+                if (state == "close") {
+                    p++
+                    d--
+                    if (d == 0) done = 1
+                    state = "after"
+                    continue
+                }
+                if (state == "key") {
+                    if (c == "}" && !elems[d]) { state = "close"; continue }
+                    if (c != "\"") fail("no key where one belongs")
+                    key[d] = str()
+                    while (p <= n && index(" \t\n\r", substr(s, p, 1)) > 0) p++
+                    if (substr(s, p, 1) != ":") fail("no colon after a key")
+                    p++
+                    state = "value"
+                    continue
+                }
+                if (state == "value") {
+                    if (d == 0 && c != "{") fail("not an object")
+                    if (c == "]" && kind[d] == "a" && !elems[d]) { state = "close"; continue }
+                    if (d > 0) elems[d] = 1
+                    if (c == "{" || c == "[") {
+                        if (d > 0) print path() "\t" c
+                        d++
+                        kind[d] = (c == "{") ? "o" : "a"
+                        elems[d] = 0
+                        key[d] = 0
+                        state = (c == "{") ? "key" : "value"
+                        p++
+                        continue
+                    }
+                    if (c == "\"") {
+                        v = str()
+                        print path() "\t" v
+                        state = "after"
+                        continue
+                    }
+                    v = ""
+                    while (p <= n && substr(s, p, 1) ~ /[-+.0-9a-zA-Z]/) { v = v substr(s, p, 1); p++ }
+                    if (v !~ /^(true|false|null|-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?)$/) fail("a value that is none")
+                    print path() "\t" v
+                    state = "after"
+                    continue
+                }
+                # state "after": a value has ended.
+                if (c == ",") {
+                    if (kind[d] == "a") { key[d]++; state = "value" } else state = "key"
+                    p++
+                    continue
+                }
+                if ((c == "}" && kind[d] == "o") || (c == "]" && kind[d] == "a")) { state = "close"; continue }
+                fail("no comma or end where one belongs")
+            }
+            if (!done) fail("an end too early")
+        }'
+}
+
+# An image reference in the full form docker pull resolves it to: "<registry>/<repository>:<tag>",
+# with docker.io and library/ filled in and :latest for a reference without a tag; empty for a
+# digest or an image ID. Sets R_HOST, R_REPO and R_TAG. (awk, prepended to the programs below.)
+REF_AWK='
+function canon(r,   i, first, rest, n, part, last) {
+    R_HOST = ""; R_REPO = ""; R_TAG = ""
+    if (r == "" || index(r, "@") > 0 || r ~ /^sha256:/) return ""
+    i = index(r, "/")
+    first = (i > 0) ? substr(r, 1, i - 1) : ""
+    if (i > 0 && (first ~ /[.:]/ || first == "localhost")) { R_HOST = first; rest = substr(r, i + 1) }
+    else { R_HOST = "docker.io"; rest = r }
+    if (R_HOST == "index.docker.io" || R_HOST == "registry-1.docker.io") R_HOST = "docker.io"
+    n = split(rest, part, "/")
+    last = part[n]
+    if (index(last, ":") > 0) {
+        R_TAG = substr(last, index(last, ":") + 1)
+        R_REPO = substr(rest, 1, length(rest) - length(R_TAG) - 1)
+    } else {
+        R_TAG = "latest"
+        R_REPO = rest
+    }
+    if (R_HOST == "docker.io" && index(R_REPO, "/") == 0) R_REPO = "library/" R_REPO
+    if (R_REPO == "" || R_TAG == "") return ""
+    return R_HOST "/" R_REPO ":" R_TAG
+}
+'
+
+# The containers, one line each: name, state, image ID, the image reference it was created from,
+# and its Docker Compose labels (project, service, working directory, configuration files).
+ids=$(dock ps -aq --no-trunc) || docker_failed ps
+: > "$work/containers"
+if [ -n "$ids" ]
+then
+    # shellcheck disable=SC2086
+    dock container inspect --format "{{.Name}}$us{{.State.Status}}$us{{.Image}}$us{{.Config.Image}}$us{{index .Config.Labels \"com.docker.compose.project\"}}$us{{index .Config.Labels \"com.docker.compose.service\"}}$us{{index .Config.Labels \"com.docker.compose.project.working_dir\"}}$us{{index .Config.Labels \"com.docker.compose.project.config_files\"}}" \
+        $ids > "$work/containers" || docker_failed "container inspect"
+fi
+
+# The tagged images and the images of the containers, read from docker image inspect's JSON: its
+# fields differ between Docker versions and image stores, and a template fails on a missing one.
+tagged=$(dock images --no-trunc --format "{{.ID}}$us{{.Repository}}") || docker_failed images
+image_ids=$( { printf '%s\n' "$tagged" | awk -F "$us" '$1 != "" && $2 != "<none>" { print $1 }'
+    awk -F "$us" '$3 != "" { print $3 }' "$work/containers"; } | sort -u)
+if [ -z "$image_ids" ]
+then
+    printf '%sDocker image updates: none\n  Docker has no images\n%s%s\n' "$green" "$footer" "$reset" | publish "$FILE"
+    publish "$LAST" < "$FILE"
+    show
+    exit 0
+fi
+# shellcheck disable=SC2086
+dock image inspect $image_ids > "$work/images.raw" || docker_failed "image inspect"
+{ printf '{"images":'; cat "$work/images.raw"; printf '}\n'; } | flatten > "$work/images.flat" 2>"$work/flatten.err" ||
+    fail "$(printf 'the answer of docker image inspect could not be read: %s\n' "$(cat "$work/flatten.err")" | wrap '  ')"
+
+# One record per image reference (unit separator between the fields): the reference as docker
+# shows it, its full form, the image the tag points to, the registry digests it was pulled as,
+# its platform, when it was built, its version label, and the containers created from it (record
+# separator between them; name, state, compose project, service, working directory,
+# configuration files and whether it runs an older image than the tag, group separator between
+# those). Containers created from a digest or an image ID go to $work/pinned.
+LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_AWK"'
+    FILENAME == ARGV[1] {
+        n = split($1, k, "/")
+        if (k[1] != "images" || n < 3) next
+        i = k[2]
+        if (!(i in seen)) { seen[i] = 1; order[++m] = i }
+        if (n == 3 && k[3] == "Id") id[i] = $2
+        else if (n == 3 && k[3] == "Os") os[i] = $2
+        else if (n == 3 && k[3] == "Architecture") arch[i] = $2
+        else if (n == 3 && k[3] == "Variant") variant[i] = $2
+        else if (n == 3 && k[3] == "Created") created[i] = $2
+        else if (n == 4 && k[3] == "RepoTags" && $2 != "[") tags[i] = tags[i] " " $2
+        else if (n == 4 && k[3] == "RepoDigests" && $2 != "[") digests[i] = digests[i] " " $2
+        if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "org.opencontainers.image.version") label[i] = $2
+        # docker compose labels the images it builds with its project.
+        if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "com.docker.compose.project") built[i] = $2
+        # What tells two images of one platform apart: when it was built, its layers and its
+        # configuration. Two image IDs with the same of these are the same image under two
+        # indexes (an index can move while this platform stays).
+        if ((n == 3 && k[3] == "Created") || k[3] == "RootFS" || k[3] == "Config")
+            print_[i] = print_[i] substr($1, length(k[1]) + length(k[2]) + 3) "=" $2 "\n"
+        next
+    }
+    {
+        # A container: name, state, image ID, reference, project, service, directory, files.
+        split($0, f, us)
+        for (j = 1; j <= 8; j++) if (f[j] == "<no value>") f[j] = ""
+        sub(/^\//, "", f[1])
+        nc++
+        cname[nc] = f[1]; cstate[nc] = f[2]; cimage[nc] = f[3]; cref[nc] = f[4]
+        cproj[nc] = f[5]; csvc[nc] = f[6]; cdir[nc] = f[7]; cfiles[nc] = f[8]
+    }
+    END {
+        for (x = 1; x <= m; x++) { i = order[x]; byid[id[i]] = i }
+        # Every tag of every image.
+        for (x = 1; x <= m; x++) {
+            i = order[x]
+            t = split(tags[i], tl, " ")
+            for (j = 1; j <= t; j++) {
+                c = canon(tl[j])
+                if (c == "" || (c in tagimg)) continue
+                tagimg[c] = i; shown[c] = tl[j]; refs[++nr] = c
+            }
+        }
+        # The containers: the reference they were created from, or pinned.
+        for (j = 1; j <= nc; j++) {
+            r = cref[j]
+            c = canon(r)
+            # A short image ID looks like a name; it is one when the image ID starts with it.
+            if (c != "" && r ~ /^[0-9a-f]+$/ && length(r) >= 12 && index(cimage[j], "sha256:" r) == 1) c = ""
+            if (c == "") {
+                printf "%s%s%s%s%s\n", cname[j], us, r, us, cstate[j] > (work "/pinned")
+                continue
+            }
+            if (!(c in tagimg)) {
+                # The tag is gone; the reference is checked with the image the container runs.
+                tagimg[c] = (cimage[j] in byid) ? byid[cimage[j]] : ""
+                shown[c] = r; refs[++nr] = c
+            }
+            ti = tagimg[c]
+            ci = (cimage[j] in byid) ? byid[cimage[j]] : ""
+            old = (ti != "" && cimage[j] != id[ti] && (ci == "" || print_[ci] != print_[ti])) ? 1 : 0
+            u = cname[j] gs cstate[j] gs cproj[j] gs csvc[j] gs cdir[j] gs cfiles[j] gs old
+            # Not "users[c] = (c in users) ? ...": mawk creates users[c] before the test.
+            if (c in users) users[c] = users[c] rs u
+            else users[c] = u
+        }
+        for (x = 1; x <= nr; x++) {
+            c = refs[x]
+            canon(c)
+            repo = R_HOST "/" R_REPO
+            i = tagimg[c]
+            dl = ""
+            # Built by docker compose under a name of its own (no registry, no namespace: on
+            # Docker Hub only official images have such names, and they carry no compose label).
+            # With the containerd image store a built image has a digest too; there is nothing
+            # to ask a registry about.
+            if (i != "" && built[i] != "" && index(repo, "docker.io/library/") == 1) i_built = 1
+            else i_built = 0
+            if (i != "" && !i_built) {
+                t = split(digests[i], ds, " ")
+                for (j = 1; j <= t; j++) {
+                    at = index(ds[j], "@")
+                    if (at == 0) continue
+                    canon(substr(ds[j], 1, at - 1))
+                    if (R_HOST "/" R_REPO == repo) dl = dl (dl == "" ? "" : " ") substr(ds[j], at + 1)
+                }
+            }
+            plat = (i != "") ? os[i] "/" arch[i] "/" variant[i] : ""
+            printf "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n", shown[c], us, c, us, (i != "" ? id[i] : ""), us, dl, us, plat, us,
+                (i != "" ? substr(created[i], 1, 10) : ""), us, (i != "" ? label[i] : ""), us, users[c] > (work "/refs.unsorted")
+        }
+    }' "$work/images.flat" "$work/containers"
+: >> "$work/refs.unsorted"
+: >> "$work/pinned"
+LC_ALL=C sort -t "$us" -k1,1 "$work/refs.unsorted" > "$work/refs"
+
+# --- the registries -----------------------------------------------------------------------------
+
+# The last answers, if the file is readable and in order; otherwise none (it can be asked again).
+# One answer per line, fields separated by the unit separator (a tab would let read merge empty
+# fields): A <time> <trigger> of the run that asked; T <reference> <time> <state> <digest> <kind>
+# <reason> for a tag; P <digest> <platform> <image digest> <built> <version> for what a digest
+# holds for a platform; C <image digest> <built> <version label> from an image's configuration.
+: > "$work/cache.old"
+if [ -f "$CACHE" ]
+then
+    LC_ALL=C awk -F "$us" '
+        ($1 == "A" && NF == 3) || ($1 == "T" && NF == 7) || ($1 == "P" && NF == 6) || ($1 == "C" && NF == 4) { print; next }
+        { bad = 1 }
+        END { exit bad }' "$CACHE" > "$work/cache.old" 2>/dev/null || : > "$work/cache.old"
+fi
+: > "$work/cache.new"
+: > "$work/tokens"
+: > "$work/hosts.bad"
+deadline=$(( $(date +%s) + TIME_BUDGET ))
+
+# The first cached line of type $1 whose next fields are $2 (and $3); this run's answers first.
+cache_get()
+{
+    LC_ALL=C awk -F "$us" -v t="$1" -v a="$2" -v b="${3-}" '
+        $1 == t && $2 == a && (b == "" || $3 == b) { print; exit }' "$work/cache.new" "$work/cache.old"
+}
+
+# Adds a line to this run's answers (separators and line breaks in a value become spaces).
+cache_put()
+{
+    c_line=$1
+    shift
+    for c_field in "$@"
+    do
+        c_line="$c_line$us$(printf '%s' "$c_field" | tr "$us$rs$gs\n" '    ')"
+    done
+    if ! grep -qxF "$c_line" "$work/cache.new"
+    then
+        printf '%s\n' "$c_line" >> "$work/cache.new"
+    fi
+}
+
+# Percent-encodes $1 for a URL query.
+urlencode()
+{
+    LC_ALL=C awk -v s="$1" 'BEGIN {
+        for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+        for (i = 1; i <= length(s); i++) {
+            c = substr(s, i, 1)
+            if (c ~ /[A-Za-z0-9._~-]/) r = r c
+            else r = r sprintf("%%%02X", ord[c])
+        }
+        print r
+    }'
+}
+
+# Sends one request: $1 HEAD or GET, $2 the URL, $3 the Accept header, $4 a bearer token or
+# nothing. Sets h_code (the HTTP status of the last answer, empty when none came) and h_err (why
+# none came). The headers of the last answer are in $work/hdr (names in lower case), a GET's body
+# in $work/body.
+http()
+{
+    q_method=$1; q_url=$2; q_accept=$3; q_token=${4-}
+    : > "$work/raw"; : > "$work/body"; : > "$work/err"
+    if [ "$client" = curl ]
+    then
+        set -- -sS -L --max-redirs 3 --connect-timeout 5 --max-time "$NET_TIMEOUT" -D "$work/raw" \
+            -H "Accept: $q_accept"
+        if [ -n "$q_token" ]
+        then
+            set -- "$@" -H "Authorization: Bearer $q_token"
+        fi
+        if [ "$q_method" = HEAD ]
+        then
+            set -- "$@" -I -o /dev/null
+        else
+            set -- "$@" -o "$work/body"
+        fi
+        curl "$@" "$q_url" 2>"$work/err"
+        q_rc=$?
+    else
+        set -- -nv -S -T "$NET_TIMEOUT" -t 1 --max-redirect=3 -O "$work/body" --header="Accept: $q_accept"
+        if [ -n "$q_token" ]
+        then
+            set -- "$@" --header="Authorization: Bearer $q_token"
+        fi
+        if [ "$q_method" = HEAD ]
+        then
+            set -- "$@" --method=HEAD
+        fi
+        wget "$@" "$q_url" 2>"$work/err"
+        q_rc=$?
+        # wget writes the headers it received to stderr, indented by two spaces.
+        sed -n 's/^  //p' "$work/err" > "$work/raw"
+    fi
+    LC_ALL=C awk '
+        { sub(/\r$/, "") }
+        /^HTTP\// { buf = $0 "\n"; next }
+        /^[A-Za-z0-9-]+:/ { i = index($0, ":"); v = substr($0, i + 1); sub(/^[ \t]+/, "", v); buf = buf tolower(substr($0, 1, i - 1)) ":" v "\n" }
+        END { printf "%s", buf }' "$work/raw" > "$work/hdr"
+    h_code=$(sed -n '1s/^HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$work/hdr")
+    h_err=""
+    if [ -z "$h_code" ]
+    then
+        h_err=$(grep -v '^  ' "$work/err" | grep . | sed -n 1p | sed -e 's/^curl: ([0-9]*) //' -e 's/^wget: //')
+        h_err=${h_err:-no answer (exit status $q_rc)}
+    fi
+}
+
+# The value of the header $1 (lower case) in the last answer.
+hdr()
+{
+    sed -n "s/^$1://p" "$work/hdr" | sed -n 1p
+}
+
+# The token this run got for registry $1 and repository $2 ("-" when none can be had).
+token_of()
+{
+    awk -v h="$1" -v r="$2" '$1 == h && $2 == r { print $3; exit }' "$work/tokens"
+}
+
+# After a 401: asks the registry's token service for an anonymous token to pull $2 from $1, the
+# way docker pull does without a login, and keeps it for this run.
+get_token()
+{
+    g_chal=$(hdr www-authenticate)
+    g_tok=""
+    case $g_chal in
+        [Bb]earer\ *)
+            g_realm=$(printf '%s' "$g_chal" | sed -n 's/.*[Rr]ealm="\([^"]*\)".*/\1/p')
+            g_service=$(printf '%s' "$g_chal" | sed -n 's/.*[Ss]ervice="\([^"]*\)".*/\1/p')
+            if [ -n "$g_realm" ]
+            then
+                g_query="scope=$(urlencode "repository:$2:pull")"
+                if [ -n "$g_service" ]
+                then
+                    g_query="service=$(urlencode "$g_service")&$g_query"
+                fi
+                case $g_realm in
+                    *\?*) g_url="$g_realm&$g_query" ;;
+                    *) g_url="$g_realm?$g_query" ;;
+                esac
+                http GET "$g_url" 'application/json'
+                if [ "$h_code" = 200 ]
+                then
+                    g_tok=$(flatten < "$work/body" 2>/dev/null | awk -F '\t' '
+                        $1 == "token" { t = $2 } $1 == "access_token" { a = $2 }
+                        END { print (t != "" ? t : a) }')
+                fi
+            fi
+            ;;
+    esac
+    printf '%s %s %s\n' "$1" "$2" "${g_tok:--}" >> "$work/tokens"
+}
+
+# A request to registry $2 (its API host) about repository $3: $1 HEAD or GET, $4 the path after
+# the repository (manifests/<tag or digest>, blobs/<digest>), $5 the Accept header. Fetches a token
+# when the registry asks for one.
+reg()
+{
+    r_method=$1; r_host=$2; r_repo=$3; r_path=$4; r_accept=$5
+    r_tok=$(token_of "$r_host" "$r_repo")
+    [ "$r_tok" != - ] || r_tok=""
+    http "$r_method" "https://$r_host/v2/$r_repo/$r_path" "$r_accept" "$r_tok"
+    if [ "$h_code" = 401 ] && [ -z "$(token_of "$r_host" "$r_repo")" ]
+    then
+        get_token "$r_host" "$r_repo"
+        r_tok=$(token_of "$r_host" "$r_repo")
+        if [ "$r_tok" != - ]
+        then
+            http "$r_method" "https://$r_host/v2/$r_repo/$r_path" "$r_accept" "$r_tok"
+        else
+            # No token: what counts is the registry's own refusal.
+            h_code=401
+        fi
+    fi
+}
+
+# May registry $1 be asked now? Sets s_state and s_reason when not.
+can_ask()
+{
+    if [ "$(date +%s)" -ge "$deadline" ]
+    then
+        s_state=time
+        s_reason="not asked: the registries took the $TIME_BUDGET seconds this check gives them"
+        return 1
+    fi
+    s_reason=$(awk -F '\t' -v h="$1" '$1 == h { print $3; exit }' "$work/hosts.bad")
+    if [ -n "$s_reason" ]
+    then
+        s_state=$(awk -F '\t' -v h="$1" '$1 == h { print $2; exit }' "$work/hosts.bad")
+        return 1
+    fi
+    return 0
+}
+
+# Sets s_state (ok, login, missing, limit, unreachable, error) and s_reason from the last answer
+# of registry $1; a registry that cannot be reached or limits pulls is not asked again this run.
+classify()
+{
+    s_reason=""
+    case $h_code in
+        200) s_state=ok ;;
+        401 | 403) s_state=login; s_reason="the registry wants a login, or does not have the image" ;;
+        404) s_state=missing; s_reason="the registry does not have it" ;;
+        429)
+            s_state=limit
+            s_reason="the registry's pull limit is reached (HTTP 429); try again later"
+            printf '%s\t%s\t%s\n' "$1" "$s_state" "$s_reason" >> "$work/hosts.bad"
+            ;;
+        '')
+            s_state=unreachable
+            s_reason="registry not reachable: $h_err"
+            printf '%s\t%s\t%s\n' "$1" "$s_state" "$s_reason" >> "$work/hosts.bad"
+            ;;
+        *) s_state=error; s_reason="the registry answered HTTP $h_code" ;;
+    esac
+}
+
+# index or manifest (one platform's image), by media type.
+kind_of()
+{
+    case $1 in
+        application/vnd.oci.image.index.v1+json | application/vnd.docker.distribution.manifest.list.v2+json) echo index ;;
+        application/vnd.oci.image.manifest.v1+json | application/vnd.docker.distribution.manifest.v2+json) echo manifest ;;
+        *) echo other ;;
+    esac
+}
+
+# The media type of the last answer, without parameters.
+content_kind()
+{
+    kind_of "$(hdr content-type | sed 's/;.*//; s/[ \t]*$//')"
+}
+
+# What the registry says about tag $1 (full form), registry API host $2, repository $3, tag $4:
+# t_state (ok, unasked or as classify), t_reason, t_digest and t_kind (index or manifest).
+tag_lookup()
+{
+    t_state=""; t_reason=""; t_digest=""; t_kind=""
+    if [ "$asking" -eq 0 ]
+    then
+        t_line=$(cache_get T "$1")
+        if [ -z "$t_line" ]
+        then
+            t_state=unasked
+            return
+        fi
+        IFS=$us read -r _ _ t_time t_state t_digest t_kind t_reason <<EOF
+$t_line
+EOF
+        cache_put T "$1" "$t_time" "$t_state" "$t_digest" "$t_kind" "$t_reason"
+        return
+    fi
+    if ! can_ask "$2"
+    then
+        t_state=$s_state; t_reason=$s_reason
+    else
+        reg HEAD "$2" "$3" "manifests/$4" "$ACCEPT_ANY"
+        classify "$2"
+        t_state=$s_state; t_reason=$s_reason
+        if [ "$t_state" = missing ]
+        then
+            t_reason="the registry no longer has this tag"
+        elif [ "$t_state" = ok ]
+        then
+            t_digest=$(hdr docker-content-digest)
+            t_kind=$(content_kind)
+            case $t_digest in
+                sha256:*) ;;
+                *) t_state=error; t_reason="the registry gave no digest for the tag" ;;
+            esac
+            if [ "$t_state" = ok ] && [ "$t_kind" = other ]
+            then
+                t_state=error
+                t_reason="the registry answered with an unknown type ($(hdr content-type))"
+            fi
+        fi
+    fi
+    cache_put T "$1" "$(date +%s)" "$t_state" "$t_digest" "$t_kind" "$t_reason"
+}
+
+# The image of platform $4 (os/architecture/variant) behind digest $3 of repository $2 at
+# registry $1: p_state, p_reason, p_pm (its digest; "none" when an index has no image for the
+# platform), p_created and p_version (from the index's annotations, if it has them). $5 is the
+# digest's kind when already known. A digest's content never changes, so the answer is kept.
+resolve()
+{
+    p_state=""; p_reason=""; p_pm=""; p_created=""; p_version=""
+    p_line=$(cache_get P "$3" "$4")
+    if [ -n "$p_line" ]
+    then
+        IFS=$us read -r _ _ _ p_pm p_created p_version <<EOF
+$p_line
+EOF
+        p_state=ok
+        cache_put P "$3" "$4" "$p_pm" "$p_created" "$p_version"
+        return
+    fi
+    if [ "$asking" -eq 0 ]
+    then
+        p_state=unasked
+        return
+    fi
+    if ! can_ask "$1"
+    then
+        p_state=$s_state; p_reason=$s_reason
+        return
+    fi
+    p_kind=${5-}
+    if [ -z "$p_kind" ]
+    then
+        reg HEAD "$1" "$2" "manifests/$3" "$ACCEPT_ANY"
+        classify "$1"
+        if [ "$s_state" != ok ]
+        then
+            p_state=$s_state; p_reason=$s_reason
+            return
+        fi
+        p_kind=$(content_kind)
+    fi
+    case $p_kind in
+        manifest)
+            p_pm=$3
+            ;;
+        index)
+            if ! can_ask "$1"
+            then
+                p_state=$s_state; p_reason=$s_reason
+                return
+            fi
+            reg GET "$1" "$2" "manifests/$3" "$ACCEPT_ANY"
+            classify "$1"
+            if [ "$s_state" != ok ]
+            then
+                p_state=$s_state; p_reason=$s_reason
+                return
+            fi
+            p_pick=$(flatten < "$work/body" 2>"$work/flatten.err" | LC_ALL=C awk -F '\t' -v want="$4" -v us="$us" '
+                BEGIN { split(want, w, "/") }
+                {
+                    n = split($1, k, "/")
+                    if (k[1] != "manifests" || n < 3) next
+                    e = k[2]
+                    if (!(e in seen)) { seen[e] = 1; order[++m] = e }
+                    if (n == 3 && k[3] == "digest") dg[e] = $2
+                    if (n == 4 && k[3] == "platform") pf[e, k[4]] = $2
+                    if (n == 4 && k[3] == "annotations" && k[4] == "org.opencontainers.image.created") cr[e] = $2
+                    if (n == 4 && k[3] == "annotations" && k[4] == "org.opencontainers.image.version") vr[e] = $2
+                }
+                END {
+                    best = ""; score = 0
+                    for (x = 1; x <= m; x++) {
+                        e = order[x]
+                        if (pf[e, "os"] != w[1] || pf[e, "architecture"] != w[2]) continue
+                        v = pf[e, "variant"]
+                        if (v == w[3]) s = 3
+                        else if (w[2] == "arm64" && (v == "" || v == "v8") && (w[3] == "" || w[3] == "v8")) s = 3
+                        else if (w[3] == "") s = 1
+                        else s = 0
+                        if (s > score) { score = s; best = e }
+                    }
+                    if (best == "") print "none" us us
+                    else print dg[best] us substr(cr[best], 1, 10) us vr[best]
+                }')
+            if [ -s "$work/flatten.err" ]
+            then
+                p_state=error
+                p_reason="the registry's index could not be read: $(cat "$work/flatten.err")"
+                return
+            fi
+            IFS=$us read -r p_pm p_created p_version <<EOF
+$p_pick
+EOF
+            case $p_pm in
+                sha256:* | none) ;;
+                *) p_state=error; p_reason="the registry's index names no digest"; return ;;
+            esac
+            ;;
+        *)
+            p_state=error
+            p_reason="the registry answered with an unknown type ($(hdr content-type))"
+            return
+            ;;
+    esac
+    p_state=ok
+    cache_put P "$3" "$4" "$p_pm" "$p_created" "$p_version"
+}
+
+# When the image $3 of repository $2 at registry $1 was built, and its version label, from its
+# configuration: c_created, c_version (both empty when they cannot be had; only shown, never
+# decisive).
+details()
+{
+    c_created=""; c_version=""
+    c_line=$(cache_get C "$3")
+    if [ -n "$c_line" ]
+    then
+        IFS=$us read -r _ _ c_created c_version <<EOF
+$c_line
+EOF
+        cache_put C "$3" "$c_created" "$c_version"
+        return
+    fi
+    if [ "$asking" -eq 0 ] || ! can_ask "$1"
+    then
+        return
+    fi
+    reg GET "$1" "$2" "manifests/$3" "$ACCEPT_MANIFEST"
+    classify "$1"
+    [ "$s_state" = ok ] || return
+    c_config=$(flatten < "$work/body" 2>/dev/null | awk -F '\t' '$1 == "config/digest" { print $2; exit }')
+    case $c_config in
+        sha256:*) ;;
+        *) return ;;
+    esac
+    can_ask "$1" || return
+    # A blob, not a manifest: Docker Hub does not count it as a pull.
+    reg GET "$1" "$2" "blobs/$c_config" '*/*'
+    classify "$1"
+    [ "$s_state" = ok ] || return
+    c_pick=$(flatten < "$work/body" 2>/dev/null | awk -F '\t' -v us="$us" '
+        $1 == "created" { c = $2 } $1 == "config/Labels/org.opencontainers.image.version" { v = $2 }
+        END { print substr(c, 1, 10) us v }')
+    IFS=$us read -r c_created c_version <<EOF
+$c_pick
+EOF
+    cache_put C "$3" "$c_created" "$c_version"
+}
+
+# --- the verdicts --------------------------------------------------------------------------------
+
+compose_cmd="docker compose"
+if ! docker compose version >/dev/null 2>&1 && command -v docker-compose >/dev/null 2>&1
+then
+    compose_cmd=docker-compose
+fi
+
+n_update=0; n_unused=0; n_recreate=0; n_current=0; n_problem=0
+blocks_used=""; blocks_unused=""; unused_cmds=""; plain_cmds=""; not_checked=""; unasked=""
+: > "$work/compose"
+
+add_not_checked()
+{
+    not_checked="$not_checked$(printf '%s: %s\n' "$1" "$2" | wrap_entry '    ')
+"
+}
+
+# The containers of a reference, one line each, with their project and state; also notes what
+# they need: $work/compose gets project, directory, files, service and pull/up, plain_cmds the
+# rest. $1 the users field, $2 the reference as shown, $3 1 when the registry has a newer image.
+user_lines()
+{
+    u_lines=""
+    u_rest=$1; u_shown=$2; u_newer=$3
+    while [ -n "$u_rest" ]
+    do
+        case $u_rest in
+            *"$rs"*) u_entry=${u_rest%%"$rs"*}; u_rest=${u_rest#*"$rs"} ;;
+            *) u_entry=$u_rest; u_rest="" ;;
+        esac
+        IFS=$gs read -r u_name u_state u_proj u_svc u_dir u_files u_old <<EOF
+$u_entry
+EOF
+        u_notes=""
+        if [ -n "$u_proj" ]
+        then
+            u_notes="compose project $u_proj"
+        fi
+        if [ "$u_state" != running ]
+        then
+            u_notes="${u_notes:+$u_notes, }$u_state"
+        fi
+        if [ "$u_old" = 1 ]
+        then
+            u_notes="${u_notes:+$u_notes, }runs an older image"
+        fi
+        u_lines="$u_lines$(printf 'used by %s%s\n' "$u_name" "${u_notes:+ ($u_notes)}" | wrap_entry '    ')
+"
+        if [ "$u_newer" = 1 ] || [ "$u_old" = 1 ]
+        then
+            if [ -n "$u_proj" ] && [ -n "$u_svc" ]
+            then
+                printf '%s%s%s%s%s%s%s%s%s\n' "$u_proj" "$us" "$u_dir" "$us" "$u_files" "$us" "$u_svc" "$us" "$u_newer" >> "$work/compose"
+            else
+                if [ "$u_newer" = 1 ]
+                then
+                    plain_cmds="$plain_cmds  update container $u_name:
+$(command_lines '    ' "docker pull $(shell_word "$u_shown")")
+$(printf 'then recreate %s with the options it was created with\n' "$u_name" | wrap '    ')
+"
+                else
+                    plain_cmds="$plain_cmds$(printf 'recreate container %s with the options it was created with, so it runs the newer local image\n' "$u_name" | wrap '  ')
+"
+                fi
+            fi
+        fi
+    done
+}
+
+while IFS=$us read -r shown canon tagid digests plat created label users <&3
+do
+    [ -n "$canon" ] || continue
+    host=${canon%%/*}
+    rest=${canon#*/}
+    repo=${rest%:*}
+    tag=${rest##*:}
+    api=$host
+    if [ "$host" = docker.io ]
+    then
+        api=registry-1.docker.io
+    fi
+    verdict=""; why=""; r_created=""; r_version=""; l_version=""; vr_label=""
+    if [ -z "$tagid" ]
+    then
+        verdict=info; why="the image is no longer here"
+    elif [ -z "$digests" ]
+    then
+        verdict=info; why="built here or loaded from a file, not pulled from a registry"
+    else
+        tag_lookup "$canon" "$api" "$repo" "$tag"
+        case $t_state in
+            ok)
+                case " $digests " in
+                    *" $t_digest "*) verdict=current ;;
+                esac
+                if [ -z "$verdict" ]
+                then
+                    resolve "$api" "$repo" "$t_digest" "$plat" "$t_kind"
+                    if [ "$p_state" != ok ]
+                    then
+                        verdict=$p_state; why=$p_reason
+                    elif [ "$p_pm" = none ]
+                    then
+                        verdict=error; why="the registry's newest image has none for ${plat%/}"
+                    else
+                        r_pm=$p_pm; r_created=$p_created; r_version=$p_version
+                        verdict=update; l_state=""; l_reason=""
+                        for d in $digests
+                        do
+                            resolve "$api" "$repo" "$d" "$plat" ""
+                            if [ "$p_state" = ok ]
+                            then
+                                if [ "$p_pm" = "$r_pm" ]
+                                then
+                                    verdict=current
+                                    break
+                                fi
+                                l_version=${l_version:-$p_version}
+                            elif [ "$p_state" != missing ]
+                            then
+                                # A digest the registry no longer has is older than the tag: it
+                                # counts as different. Anything else leaves it open.
+                                l_state=$p_state; l_reason=$p_reason
+                            fi
+                        done
+                        if [ "$verdict" = update ] && [ -n "$l_state" ]
+                        then
+                            verdict=$l_state; why=$l_reason
+                        fi
+                    fi
+                fi
+                ;;
+            *) verdict=$t_state; why=$t_reason ;;
+        esac
+    fi
+    case $verdict in
+        login) verdict=info ;;
+        current | update | info | unasked) ;;
+        *) verdict=problem ;;
+    esac
+
+    in_use=0
+    stale=0
+    if [ -n "$users" ]
+    then
+        in_use=1
+        case "$users" in
+            *"${gs}1"|*"${gs}1$rs"*) stale=1 ;;
+        esac
+    fi
+    newer=0
+    [ "$verdict" != update ] || newer=1
+
+    if [ "$verdict" = update ] || [ "$stale" -eq 1 ]
+    then
+        if [ "$verdict" = update ]
+        then
+            n_update=$((n_update + 1))
+            if [ -z "$r_created" ]
+            then
+                details "$api" "$repo" "$r_pm"
+                r_created=$c_created; vr_label=$c_version
+            fi
+            if [ -n "$l_version" ] && [ -n "$r_version" ] && [ "$l_version" != "$r_version" ]
+            then
+                title="$l_version -> $r_version"
+            elif [ -n "$label" ] && [ -n "$vr_label" ] && [ "$label" != "$vr_label" ]
+            then
+                title="$label -> $vr_label"
+            else
+                title="newer image in the registry"
+            fi
+            built="local image built ${created:-on an unknown date}"
+            if [ -n "$r_created" ]
+            then
+                built="$built, registry image $r_created"
+            fi
+        else
+            n_recreate=$((n_recreate + 1))
+            title="newer local image, not yet used by every container"
+            built=""
+        fi
+        block="$(printf '%s: %s\n' "$shown" "$title" | wrap_entry '  ')
+"
+        if [ -n "$built" ]
+        then
+            block="$block$(printf '%s\n' "$built" | wrap '    ')
+"
+        fi
+        if [ "$in_use" -eq 1 ]
+        then
+            user_lines "$users" "$shown" "$newer"
+            blocks_used="$blocks_used$block$u_lines"
+        else
+            n_unused=$((n_unused + 1))
+            blocks_unused="$blocks_unused${block}    used by no container
+"
+            unused_cmds="$unused_cmds$(command_lines '    ' "docker pull $(shell_word "$shown")")
+$(command_lines '    ' "docker image rm $(shell_word "$shown")")
+"
+        fi
+    fi
+    case $verdict in
+        current) n_current=$((n_current + 1)) ;;
+        info) add_not_checked "$shown" "$why" ;;
+        unasked) unasked="$unasked, $shown"; n_problem=$((n_problem + 1)) ;;
+        problem) add_not_checked "$shown" "$why"; n_problem=$((n_problem + 1)) ;;
+    esac
+done 3< "$work/refs"
+
+while IFS=$us read -r p_name p_ref p_state <&3
+do
+    [ -n "$p_name" ] || continue
+    add_not_checked "container $p_name" "created from a digest or an image ID ($(printf '%s' "$p_ref" | cut -c1-40)), not a tag"
+done 3< "$work/pinned"
+
+if [ "$asking" -eq 1 ]
+then
+    mkdir -p -m 0755 "${CACHE%/*}"
+    { printf 'A%s%s%s%s\n' "$us" "$(date +%s)" "$us" "$checked_by"; cat "$work/cache.new"; } | publish "$CACHE"
+fi
+
+# The compose commands, one block per project: pull the services with a newer image, then
+# recreate those and the ones whose container runs an older image than the local one.
+compose_block=""
+if [ -s "$work/compose" ]
+then
+    projects=$(cut -d "$us" -f1 "$work/compose" | LC_ALL=C sort -u)
+    for proj in $projects
+    do
+        dir=$(awk -F "$us" -v p="$proj" '$1 == p && $2 != "" { print $2; exit }' "$work/compose")
+        files=$(awk -F "$us" -v p="$proj" '$1 == p && $3 != "" { print $3; exit }' "$work/compose")
+        pulls=$(awk -F "$us" -v p="$proj" '$1 == p && $5 == 1 { print $4 }' "$work/compose" | LC_ALL=C sort -u | tr '\n' ' ')
+        ups=$(awk -F "$us" -v p="$proj" '$1 == p { print $4 }' "$work/compose" | LC_ALL=C sort -u | tr '\n' ' ')
+        # -f only where docker compose, started in the directory, would not find the file itself.
+        f_opts=""
+        first_default=""
+        for name in compose.yaml compose.yml docker-compose.yaml docker-compose.yml
+        do
+            if [ -n "$dir" ] && [ -f "$dir/$name" ]
+            then
+                first_default="$dir/$name"
+                break
+            fi
+        done
+        if [ -z "$dir" ] || [ "$files" != "$first_default" ]
+        then
+            old_ifs=$IFS
+            IFS=,
+            for f in $files
+            do
+                f_opts="$f_opts -f $(shell_word "$f")"
+            done
+            IFS=$old_ifs
+        fi
+        compose_block="$compose_block  update compose project $proj:
+"
+        if [ -n "$dir" ]
+        then
+            compose_block="$compose_block$(command_lines '    ' "cd $(shell_word "$dir")")
+"
+        fi
+        if [ -n "$pulls" ]
+        then
+            compose_block="$compose_block$(command_lines '    ' "$compose_cmd -p $proj$f_opts pull ${pulls% }")
+"
+        fi
+        compose_block="$compose_block$(command_lines '    ' "$compose_cmd -p $proj$f_opts up -d ${ups% }")
+"
+    done
+fi
+
+if [ -n "$unasked" ]
+then
+    not_checked="$not_checked$(printf 'not asked yet: %s; the registries are asked after apt update and by hand\n' "${unasked#, }" | wrap_entry '    ')
+"
+fi
+
+answers=""
+if [ "$asking" -eq 0 ]
+then
+    IFS=$us read -r _ a_time a_by <<EOF
+$(awk -F "$us" '$1 == "A" { print; exit }' "$work/cache.old")
+EOF
+    case $a_time in
+        '' | *[!0-9]*) answers="  the registries have not been asked yet" ;;
+        *) answers="  registry answers from $(date -d "@$a_time" '+%Y-%m-%d %H:%M:%S %:z') ($a_by)" ;;
+    esac
+fi
+
+total=$((n_update + n_recreate))
+body=""
+if [ "$total" -gt 0 ]
+then
+    color=$orange
+    heading="Docker image updates: $total"
+    if [ "$n_unused" -gt 0 ]
+    then
+        heading="$heading ($n_unused not in use)"
+    fi
+    body="$blocks_used$blocks_unused$compose_block$plain_cmds"
+    if [ -n "$unused_cmds" ]
+    then
+        body="$body  pull the images not in use, or remove them:
+$unused_cmds"
+    fi
+elif [ "$n_problem" -gt 0 ]
+then
+    color=$orange
+    heading="Docker image updates: none found, $n_problem not checked"
+else
+    color=$green
+    heading="Docker image updates: none"
+    if [ "$n_current" -eq 1 ]
+    then
+        body="  1 image checked against its registry, current
+"
+    elif [ "$n_current" -gt 1 ]
+    then
+        body="$(printf '%s images checked against their registries, all current\n' "$n_current" | wrap '  ')
+"
+    else
+        body="  no image to check against a registry
+"
+    fi
+fi
+if [ -n "$not_checked" ]
+then
+    body="$body  not checked:
+$not_checked"
+fi
+printf '%s%s\n%s%s%s%s\n' "$color" "$heading" "$body" "${answers:+$answers
+}" "$footer" "$reset" | publish "$FILE"
+publish "$LAST" < "$FILE"
+show
+exit 0

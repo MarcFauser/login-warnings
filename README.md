@@ -3,8 +3,9 @@
 Warnings that every interactive login shell on a Debian server shows, in every terminal
 window: package updates and leftovers, programs and a kernel that only a restart brings up to
 date, password logins over SSH, PostgreSQL databases with an outdated collation version, ZFS
-volumes without their link, Node.js installed with nvm, systemd units that have failed, and
-firmware updates that fwupd knows of. Each
+volumes without their link, Node.js installed with nvm, systemd units that have failed,
+firmware updates that fwupd knows of, and Docker images with a newer version in their registry.
+Each
 check writes one section of the display into `/run/login-warnings`, always with the time it ran
 (`failed-units` asks systemd each time the display is shown instead), and where something is to
 do, the command that does it: green when all is well, orange when something needs attention, red
@@ -37,11 +38,11 @@ SSH password login: OFF
 ```
 
 Each server shows only the checks that fit it (see [Choosing the checks](#choosing-the-checks)):
-this one has no PostgreSQL, no ZFS volumes, no Node.js from nvm and no fwupd.
+this one has no PostgreSQL, no ZFS volumes, no Node.js from nvm, no fwupd and no Docker.
 
 Every line stays below 80 columns, so nothing wraps in a normal terminal window.
 
-Eight checks:
+Nine checks:
 
 | Check | Reports |
 | --- | --- |
@@ -53,6 +54,7 @@ Eight checks:
 | `nvm-node` | Node.js installed with nvm, which apt does not see: a newer release of the line, the security releases the installed or a running version lacks, a line past its end of life, versions left over, and which programs run on them, with the `nvm` commands and how the programs move to the new version (for pm2, the commands). |
 | `failed-units` | systemd units in the state "failed", each with when and why it failed and what starts it (for a timer, its next run), with the commands that show why, start it again and clear the state. Asked each time the display is shown, not at boot, dpkg or apt update. |
 | `firmware-updates` | Firmware updates that fwupd knows of, also those fwupd cannot install right now (with its reason): the installed and the newest version, the release date, the CVEs fixed in between, and the `fwupdmgr update` command; red when a release fixes a CVE. |
+| `docker-updates` | Docker images whose registry has a newer image for this host's platform, whether a container uses them or not, and containers that still run an older image than their tag: the versions or build dates, the containers, and the `docker compose` commands for exactly the services concerned (`docker pull` for other containers, `docker image rm` as the other choice for an unused image). |
 
 ## How it works
 
@@ -74,7 +76,8 @@ Eight checks:
 | `/usr/local/sbin/nvm-node-check` | The `nvm-node` check; writes `/run/login-warnings/nvm-node`. |
 | `/usr/local/sbin/failed-units-check` | The `failed-units` check; writes no file: `login-warnings show` runs it each time it shows the display. |
 | `/usr/local/sbin/firmware-updates-check` | The `firmware-updates` check; writes `/run/login-warnings/firmware-updates`. |
-| `/var/cache/login-warnings` | Node.js's release list and release schedule, downloaded by `nvm-node-check`; can be deleted at any time. |
+| `/usr/local/sbin/docker-updates-check` | The `docker-updates` check; writes `/run/login-warnings/docker-updates`. |
+| `/var/cache/login-warnings` | Node.js's release list and release schedule, downloaded by `nvm-node-check`; the registries' last answers about Docker images (`docker-updates`). Can be deleted at any time. |
 | `/var/lib/login-warnings` | When the last apt update started and when it last reached a repository, and a marker while an apt update has not reached one; the latest release and when it was checked; the last zvol link repair that did something (`zvol-links-repair`); the Docker containers the last `pg-collation` check reached (`pg-collation-containers`), which the check at boot waits for. |
 
 Nothing is ever silent: an empty login would look exactly like an all-clear. Every section
@@ -95,8 +98,8 @@ windows on the same connection.
 system (`/run/systemd/system` exists), `ssh-password` if an SSH server (`sshd`) is installed, `pg-collation` if PostgreSQL is installed locally (from the Debian or PGDG packages, or
 bundled with the GitLab Linux package) or runs in a Docker container, `zvol-links` if ZFS has
 volumes (`zfs list -t volume`), `nvm-node` if nvm has installed a Node.js
-(`<home>/.nvm/versions/node`, or a running node of nvm), and `firmware-updates` if fwupd is
-installed (`fwupdmgr`).
+(`<home>/.nvm/versions/node`, or a running node of nvm), `firmware-updates` if fwupd is
+installed (`fwupdmgr`), and `docker-updates` if Docker is installed (`docker`).
 A check you switch off stays off when you install an update.
 
 ```bash
@@ -109,7 +112,8 @@ login-warnings enable apt-updates
 login stops showing it immediately. If PostgreSQL is installed later, `login-warnings enable
 pg-collation` switches its check on. Likewise `login-warnings enable zvol-links` for ZFS volumes
 created later; if ZFS itself came later, run `bash /usr/local/src/login-warnings/install.sh`
-again, which enables the repair at boot. For nvm installed later: `login-warnings enable nvm-node`.
+again, which enables the repair at boot. For nvm installed later: `login-warnings enable nvm-node`,
+for Docker installed later: `login-warnings enable docker-updates`.
 
 Run every enabled check by hand and see the results, or a single check:
 
@@ -123,6 +127,7 @@ zvol-links-check
 nvm-node-check
 failed-units-check
 firmware-updates-check
+docker-updates-check
 ```
 
 ## apt-updates: package updates
@@ -912,6 +917,76 @@ A new release on the LVFS appears after fwupd has fetched the changed list (with
 next of those runs. After
 installing firmware (and the reboot it needs), run `firmware-updates-check`.
 
+## docker-updates: Docker images
+
+apt does not see the images Docker runs, and Docker never checks them for updates by itself. The
+check lists every tagged image and the image of every container, asks each image's registry
+which image the tag points to now, and lists those with a newer one: the versions where both
+sides name one (the image's annotation `org.opencontainers.image.version`, or its label of that
+name), otherwise when each was built, and the containers that use the image. An image that no
+container uses is listed as well, marked "used by no container", with the commands to pull it
+or remove it: the next container created from it would start the old one. A container that still
+runs an older image than its tag (the new image was pulled, the container not recreated) is listed
+too. For a Docker Compose project the section gives the commands for exactly the services
+concerned, run in the project directory (`-f` only where compose would not find the file itself,
+`docker-compose` where the compose plugin is missing); for other containers `docker pull` and a
+note to recreate them with the options they were created with. On a host running PatchMon:
+
+```
+Docker image updates: 3 (1 not in use)
+  postgres:18: 18.6 -> 18.7
+    local image built 2026-11-05, registry image 2026-12-16
+    used by patchmon-database-1 (compose project patchmon)
+  redis:8: 8.10.3 -> 8.12.2
+    local image built 2026-11-05, registry image 2026-12-08
+    used by patchmon-redis-1 (compose project patchmon)
+  guacamole/guacd:latest: newer image in the registry
+    local image built 2026-02-25, registry image 2026-12-17
+    used by no container
+  update compose project patchmon:
+    cd /opt/patchmon
+    docker compose -p patchmon pull database redis
+    docker compose -p patchmon up -d database redis
+  pull the images not in use, or remove them:
+    docker pull guacamole/guacd:latest
+    docker image rm guacamole/guacd:latest
+  checked 2026-12-17 23:54:50 +01:00 (by hand)
+  check again: docker-updates-check
+```
+
+It asks the way `docker pull` resolves a tag, without credentials: a HEAD request for the tag's
+digest, which Docker Hub does not count as a pull. A tag usually points to an index of images
+for several platforms, and an index can move while this host's image stays the same (a new
+platform, a rebuilt attestation); so when the digest has moved, the check follows it down to the
+image for this host's platform (os, architecture, variant) on both sides and reports an update
+only when that one differs. The local side goes through the digest the image was pulled as, which
+works with both of Docker's image stores: the containerd store and the older graph drivers
+(Debian 13's `docker.io` 26.1, for one). That needs a GET of the index, which Docker Hub
+does count; what a digest holds never changes, so the answer is kept in
+`/var/cache/login-warnings/docker-updates` and the GET happens once per new digest.
+
+The registries are asked after every apt update (once a day, see above) and when the check runs
+by hand, within 80 seconds together; a registry that cannot be reached is asked once per run. At
+boot and after a dpkg run the check compares with their last answers, and the section says when
+those were given; a login never waits for the network. After updating, run `docker-updates-check`.
+
+Not checked, and listed as such without turning the section orange: an image built on the host
+(no registry digest; with the containerd store, an image docker compose built under a name of its
+own, which has a digest too), a container created from a digest or an image ID instead of a tag,
+and an image whose registry wants a login. The check reads no credentials, neither
+`/root/.docker/config.json` nor a credential helper; a private image is therefore not checked.
+
+| State | Section |
+| --- | --- |
+| every image is current | `Docker image updates: none` and how many images were checked (green) |
+| a registry has a newer image for a tag | `Docker image updates: <count>`, each image with its versions or build dates and its containers, then the commands (orange) |
+| ... and no container uses the image | `used by no container`, `(<n> not in use)` in the title, `docker pull` or `docker image rm` (orange) |
+| a container runs an older image than its tag | `newer local image, not yet used by every container`, `runs an older image`, and `up -d` for it (orange) |
+| an image built on the host, a container created from a digest or an image ID, a registry that wants a login | listed under `not checked:`, the color unchanged (green when all else is current) |
+| a registry cannot be reached, limits pulls (HTTP 429), no longer has the tag, answers with an error; registries not asked yet or out of time | listed under `not checked:` with the reason; `Docker image updates: none found, <n> not checked` (orange) |
+| Docker is not installed, or neither `curl` nor GNU `wget` | `Docker image updates: NOTHING CHECKED` (orange) |
+| `docker` does not answer within 60 seconds or fails, or its answer cannot be read | `Docker image updates: CHECK FAILED` with the reason, then the last successful result (orange); exit status 1 |
+
 ## Requirements
 
 - Debian or a derivative with systemd, dpkg and apt
@@ -924,6 +999,8 @@ installing firmware (and the reboot it needs), run `firmware-updates-check`.
 - for `nvm-node`: access to `nodejs.org` and `raw.githubusercontent.com` over HTTPS
 - for `firmware-updates`: fwupd (`fwupd`), with its `fwupd-refresh.timer` downloading the firmware
   list
+- for `docker-updates`: Docker (`docker`), `curl` or GNU `wget`, and access to the image
+  registries over HTTPS
 
 ## Installation
 
@@ -1002,7 +1079,7 @@ rm -f /etc/systemd/system/login-warnings.service /etc/systemd/system/login-warni
       /usr/local/sbin/apt-updates-check /usr/local/sbin/ssh-password-check \
       /usr/local/sbin/restart-check /usr/local/sbin/zvol-links-check \
       /usr/local/sbin/nvm-node-check /usr/local/sbin/failed-units-check \
-      /usr/local/sbin/firmware-updates-check \
+      /usr/local/sbin/firmware-updates-check /usr/local/sbin/docker-updates-check \
       /usr/local/sbin/pg-collation-check /usr/local/sbin/pg-collation-fix
 rm -rf /etc/login-warnings.d /run/login-warnings /var/lib/login-warnings /var/cache/login-warnings \
        /usr/local/src/login-warnings

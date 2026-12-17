@@ -12,6 +12,7 @@
 #   /usr/local/sbin/nvm-node-check               writes /run/login-warnings/nvm-node
 #   /usr/local/sbin/failed-units-check           prints the failed-units section each time the display is shown
 #   /usr/local/sbin/firmware-updates-check       writes /run/login-warnings/firmware-updates
+#   /usr/local/sbin/docker-updates-check         writes /run/login-warnings/docker-updates
 #   /etc/systemd/system/login-warnings.service   runs the checks after every boot
 #   /etc/systemd/system/login-warnings-zvol-repair.service
 #                                                repairs missing zvol links at boot (where ZFS is installed)
@@ -20,13 +21,16 @@
 #   /etc/profile.d/login-warnings.sh             shows the results in every interactive login shell
 #   /etc/login-warnings.d/<check>                one file per enabled check (<check>.off: switched off)
 #   /var/lib/login-warnings                      when the last apt update started and reached a repository, whether one is unfinished
-#   /var/cache/login-warnings                    Node.js's release list and schedule (nvm-node, created by the check)
+#   /var/cache/login-warnings                    Node.js's release list and schedule (nvm-node), the
+#                                                registries' last answers (docker-updates); created
+#                                                by the checks
 #
 # Registers apt-updates and restart, failed-units where systemd is the init system,
 # ssh-password if an SSH server (sshd) is installed, pg-collation if PostgreSQL is installed
 # locally (Debian/PGDG packages, or the PostgreSQL bundled with the GitLab Linux package) or
 # runs in a Docker container, zvol-links where ZFS has volumes, nvm-node where nvm has
-# installed a Node.js, and firmware-updates where fwupd is installed. A check that was
+# installed a Node.js, firmware-updates where fwupd is installed, and docker-updates where
+# Docker is installed. A check that was
 # switched off (login-warnings disable) stays off. Run as root from the unpacked release
 # archive (/usr/local/src/login-warnings) or a checkout of this repository. Safe to run again;
 # existing files are overwritten, which is also how updates are applied (login-warnings update
@@ -42,7 +46,7 @@ then
 fi
 
 for file in login-warnings apt-updates-check ssh-password-check pg-collation-check pg-collation-fix \
-    restart-check zvol-links-check nvm-node-check failed-units-check firmware-updates-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
+    restart-check zvol-links-check nvm-node-check failed-units-check firmware-updates-check docker-updates-check login-warnings.service login-warnings-zvol-repair.service dpkg-login-warnings.cfg apt-login-warnings.conf login-warnings.sh
 do
     if [ ! -f "$src/$file" ]
     then
@@ -99,6 +103,7 @@ install -m 0755 -o root -g root "$src/zvol-links-check" /usr/local/sbin/zvol-lin
 install -m 0755 -o root -g root "$src/nvm-node-check" /usr/local/sbin/nvm-node-check
 install -m 0755 -o root -g root "$src/failed-units-check" /usr/local/sbin/failed-units-check
 install -m 0755 -o root -g root "$src/firmware-updates-check" /usr/local/sbin/firmware-updates-check
+install -m 0755 -o root -g root "$src/docker-updates-check" /usr/local/sbin/docker-updates-check
 install -m 0644 -o root -g root "$src/login-warnings.service" /etc/systemd/system/login-warnings.service
 install -m 0644 -o root -g root "$src/login-warnings-zvol-repair.service" /etc/systemd/system/login-warnings-zvol-repair.service
 install -m 0644 -o root -g root "$src/dpkg-login-warnings.cfg" /etc/dpkg/dpkg.cfg.d/login-warnings
@@ -209,6 +214,12 @@ then
 else
     echo "  firmware-updates: not registered, fwupd is not installed (fwupdmgr)"
 fi
+if command -v docker >/dev/null 2>&1
+then
+    register docker-updates
+else
+    echo "  docker-updates: not registered, Docker is not installed (docker)"
+fi
 
 systemctl daemon-reload
 systemctl enable --quiet login-warnings.service
@@ -232,6 +243,7 @@ echo "  /usr/local/sbin/zvol-links-check"
 echo "  /usr/local/sbin/nvm-node-check"
 echo "  /usr/local/sbin/failed-units-check"
 echo "  /usr/local/sbin/firmware-updates-check"
+echo "  /usr/local/sbin/docker-updates-check"
 echo "  /etc/systemd/system/login-warnings.service (enabled)"
 if [ "$zfs" -eq 1 ]
 then
