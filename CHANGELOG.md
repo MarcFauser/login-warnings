@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [11.3.0] - 2026-12-18
+
+### Changed
+
+- `docker-updates` lists the outdated images that no container uses last, one line each under
+  `not in use:`, with one `docker image rm` for all of them, instead of an entry with dates and
+  `used by no container` and a `docker pull` and `docker image rm` for each. A pulled image that
+  is the base of such an unused build shares the build's line (`php-php84:latest and its base
+  php:8.4-fpm: ...`). The title counts the two apart: `Docker image updates: 1, 4 not in use`.
+  On a host with one update in use and two old builds with their bases, 19 lines instead of 36.
+
+### Added
+
+- `docker-updates` takes the versions from the variables of the images' environment that end in
+  `_VERSION` (`DOTNET_VERSION`, `PHP_VERSION`) where the annotation and the label name none or the
+  same on both sides: Microsoft's .NET images carry their Ubuntu base's version as label and no
+  annotation, and showed "newer image in the registry"; now `11.0.0 -> 11.0.1`. Variables that
+  change differently are named. An image built here is compared with its base through its own
+  environment, which it has from the base. The registry's answer is kept in the cache under a new
+  line type; a cache of 11.2.0 stays valid, and its old lines are asked again.
+
 ## [11.2.0] - 2026-12-18
 
 ### Added

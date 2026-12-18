@@ -1362,3 +1362,52 @@ one mistake each fail there. Shown read-only on three hosts with their real resu
 matched the sections each time.
 
 Version 11.2.0: a small addition.
+
+## 2026-12-18 - 11.3.0: images not in use on one line each, versions from the environment
+
+On one host the user found five Docker image updates and felt they could not be right. They were
+right, all five, but four of them were leftovers: two builds that compose had made before the
+host switched to prebuilt images from a registry, and the two official images they were built
+on. No container used any of the four. They took 16 of the section's 36 lines, each with its
+dates, "used by no container" and two commands, and looked like as many updates as the one that
+mattered. That one, Microsoft's aspnet:11.0, said only "newer image in the registry": its index
+has no annotations, and its label `org.opencontainers.image.version` is 26.04, the version of
+its Ubuntu base, the same on both sides. The .NET version is in its environment, as
+`DOTNET_VERSION` and `ASPNET_VERSION`; read with Docker's own tools on the host, 11.0.0 locally
+and 11.0.1 in the registry.
+
+What no container uses now comes last, one line each, under `not in use:`, and one
+`docker image rm` removes all of them. The advice used to be to pull them or remove them; pulling
+an image nothing uses only keeps it current for a container that may never come, and the next
+`docker run` or compose pull fetches the new one anyway. A pulled image that is the base of such
+an unused build is named on the build's line ("php-php84:latest and its base php:8.4-fpm") and
+not again on its own: the two belong together and go together. That holds only when the build
+names that base as the one with the newer image; a base whose build is current, or in use, keeps
+its own entry as before. The title counts the two kinds apart, `1, 4 not in use`, so the number
+in front is what needs doing. In the test that rebuilds that host, the section takes 19 lines.
+
+For the versions, the check now also reads the variables of the image's environment that end in
+`_VERSION`, but only after the annotation and the label: for the official images those are the
+version of the program, and an environment variable may belong to a helper (`GOSU_VERSION` in
+the postgres images). Only names both sides have are compared; when several change alike, as the
+two .NET ones do, the change is shown once, otherwise each with its name. The registry side comes
+from the image's configuration, which the check already read for the build date where the index
+has none; it now also reads it when the index names a date but no version and the local image has
+such variables. A build has the variables of its base unless its Dockerfile sets them, so a build
+on the aspnet image is compared through its own environment; that is the one place where a
+Dockerfile that overrides a variable would show a wrong version, and it is used only where the
+base has no version annotation.
+
+The cache gets a new line type for the configuration (D, with the variables). The old one (C) is
+still accepted, so the cache of 11.2.0 is not thrown away at the first boot, but not used: a
+configuration read before had no variables, and is asked again once.
+
+Tested with five more states in seven runs (the host as it was, again at boot, and at boot with a
+C line of 11.2.0 in the cache;
+two variables that change differently next to one that stayed and one only the local image has;
+a build on the aspnet image; two unused builds on one unused base, removed once; an unused base
+whose build is current), and eleven more broken copies. The multi-base tests got a container each,
+so that their full entries stay what is tested. Not tried on the host: the user had already
+removed the four leftovers.
+
+Version 11.3.0: a change to the display and a small addition.

@@ -926,35 +926,40 @@ installing firmware (and the reboot it needs), run `firmware-updates-check`.
 apt does not see the images Docker runs, and Docker never checks them for updates by itself. The
 check lists every tagged image and the image of every container, asks each image's registry
 which image the tag points to now, and lists those with a newer one: the versions where both
-sides name one (the image's annotation `org.opencontainers.image.version`, or its label of that
-name), otherwise when each was built, and the containers that use the image. An image that no
-container uses is listed as well, marked "used by no container", with the commands to pull it
-or remove it: the next container created from it would start the old one. A container that still
-runs an older image than its tag (the new image was pulled, the container not recreated) is listed
-too. For a Docker Compose project the section gives the commands for exactly the services
-concerned, run in the project directory (`-f` only where compose would not find the file itself,
-`docker-compose` where the compose plugin is missing); for other containers `docker pull` and a
-note to recreate them with the options they were created with. On a host running PatchMon:
+sides name one, otherwise when each was built, and the containers that use the image. The
+versions are the image's annotation `org.opencontainers.image.version` or its label of that name;
+where those are missing or the same on both sides (Microsoft's .NET images carry the version of
+their Ubuntu base as label), the variables of the images' environment that end in `_VERSION` and
+differ, such as `DOTNET_VERSION`. A container that still runs an older image than its tag (the new
+image was pulled, the container not recreated) is listed too. For a Docker Compose project the
+section gives the commands for exactly the services concerned, run in the project directory
+(`-f` only where compose would not find the file itself, `docker-compose` where the compose
+plugin is missing); for other containers `docker pull` and a note to recreate them with the
+options they were created with.
+
+Images that no container uses are listed as well, last, one line each, with one `docker image rm`
+for all of them: the next container created from one would start the old image. A pulled image
+that is the base of such an unused build (see below) shares the build's line. On a host with one
+web application and two builds left over from before:
 
 ```
-Docker image updates: 3 (1 not in use)
-  postgres:18: 18.6 -> 18.7
-    local image built 2026-11-05, registry image 2026-12-16
-    used by patchmon-database-1 (compose project patchmon)
-  redis:8: 8.10.3 -> 8.12.2
-    local image built 2026-11-05, registry image 2026-12-08
-    used by patchmon-redis-1 (compose project patchmon)
-  guacamole/guacd:latest: newer image in the registry
-    local image built 2026-02-25, registry image 2026-12-17
-    used by no container
-  update compose project patchmon:
-    cd /opt/patchmon
-    docker compose -p patchmon pull database redis
-    docker compose -p patchmon up -d database redis
-  pull the images not in use, or remove them:
-    docker pull guacamole/guacd:latest
-    docker image rm guacamole/guacd:latest
-  checked 2026-12-17 23:54:50 +01:00 (by hand)
+Docker image updates: 1, 4 not in use
+  mcr.microsoft.com/dotnet/aspnet:11.0: 11.0.0 -> 11.0.1
+    local image built 2026-11-10, registry image 2026-12-15
+    used by shop-web-1 (compose project shop)
+  update compose project shop:
+    cd /srv/shop
+    docker compose -p shop pull web
+    docker compose -p shop up -d web
+  not in use:
+    php-php84:latest and its base php:8.4-fpm: 8.4.28-fpm-trixie ->
+      8.4.29-fpm-trixie
+    php-php85:latest and its base php:8.5-fpm: 8.5.13-fpm-trixie ->
+      8.5.14-fpm-trixie
+  remove them, or update them before they are used again:
+    docker image rm php-php84:latest php:8.4-fpm php-php85:latest \
+      php:8.5-fpm
+  checked 2026-12-18 22:58:35 +01:00 (by hand)
   check again: docker-updates-check
 ```
 
@@ -967,7 +972,10 @@ only when that one differs. The local side goes through the digest the image was
 works with both of Docker's image stores: the containerd store and the older graph drivers
 (Debian 13's `docker.io` 26.1, for one). That needs a GET of the index, which Docker Hub
 does count; what a digest holds never changes, so the answer is kept in
-`/var/cache/login-warnings/docker-updates` and the GET happens once per new digest.
+`/var/cache/login-warnings/docker-updates` and the GET happens once per new digest. The same holds
+for the registry image's configuration, which the check reads (a GET of its manifest and one of
+the configuration) when the index names no build date, or no version while the local image has
+`_VERSION` variables.
 
 The registries are asked after every apt update (once a day, see above) and when the check runs
 by hand, within 80 seconds together; a registry that cannot be reached is asked once per run. At
@@ -1013,10 +1021,10 @@ private image is therefore not checked.
 | --- | --- |
 | every image is current | `Docker image updates: none` and how many images were checked (green) |
 | a registry has a newer image for a tag | `Docker image updates: <count>`, each image with its versions or build dates and its containers, then the commands (orange) |
-| ... and no container uses the image | `used by no container`, `(<n> not in use)` in the title, `docker pull` or `docker image rm` (orange) |
+| ... and no container uses the image | a line under `not in use:`, `<n>, <m> not in use` in the title, one `docker image rm` for all of them (orange) |
 | a container runs an older image than its tag | `newer local image, not yet used by every container`, `runs an older image`, and `up -d` for it (orange) |
-| an image built here whose base has a newer image | `base image <base> <versions>, rebuild`, `build --pull` and `up -d` for a compose service, `docker build --pull` for other containers, `docker image rm` as the other choice when no container uses it (orange) |
-| a base image tagged here | `base of <build>` with its own entry; not counted as not in use while one of its builds is in use |
+| an image built here whose base has a newer image | `base image <base> <versions>, rebuild`, `build --pull` and `up -d` for a compose service, `docker build --pull` for other containers; when no container uses it, a line under `not in use:` (orange) |
+| a base image tagged here | `base of <build>` with its own entry; not counted as not in use while one of its builds is in use; on the line of its build (`and its base`) when that build is not in use either |
 | a build whose base is not known or pinned to a digest, a container created from a digest or an image ID, a registry that wants a login | listed under `not checked:`, the color unchanged (green when all else is current) |
 | a registry cannot be reached, limits pulls (HTTP 429), no longer has the tag, answers with an error; registries not asked yet or out of time | listed under `not checked:` with the reason; `Docker image updates: none found, <n> not checked` (orange) |
 | Docker is not installed, or neither `curl` nor GNU `wget` | `Docker image updates: NOTHING CHECKED` (orange) |

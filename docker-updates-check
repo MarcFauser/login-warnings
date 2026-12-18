@@ -5,11 +5,12 @@
 # /run/login-warnings/docker-updates; login-warnings shows that file in every interactive login
 # shell, as one section of its display. It looks at every tagged image and at the image of every
 # container: an image with a newer version in the registry is listed whether a container uses it
-# or not (an unused one is marked as such), and so is a container that still runs an older image
-# than its tag points to (pulled, but not recreated). For a container of a Docker Compose project
-# it shows the compose commands that update it; otherwise docker pull. Orange for updates and for
-# images it could not check, green when everything is current. A failed check shows CHECK FAILED
-# in orange with the last successful result (kept in /run/login-warnings/.docker-updates.last).
+# or not (the unused ones last, one line each, with one command that removes them), and so is a
+# container that still runs an older image than its tag points to (pulled, but not recreated).
+# For a container of a Docker Compose project it shows the compose commands that update it;
+# otherwise docker pull. Orange for updates and for images it could not check, green when
+# everything is current. A failed check shows CHECK FAILED in orange with the last successful
+# result (kept in /run/login-warnings/.docker-updates.last).
 #
 # How it compares: the registry is asked for the tag's digest (a HEAD request, which Docker Hub
 # does not count as a pull), the same way docker pull would resolve it, without credentials: an
@@ -20,7 +21,9 @@
 # Hub does count; it happens only when a digest moved, and since content behind a digest never
 # changes, the answer is kept in /var/cache/login-warnings/docker-updates. The registries are
 # asked after every apt update and when the check runs by hand; at boot and after a dpkg run it
-# compares with their last answers, so a login never waits for the network.
+# compares with their last answers, so a login never waits for the network. The versions it shows
+# are the images' annotations or labels org.opencontainers.image.version; where those are missing
+# or the same on both sides, the *_VERSION variables of the images' environment that differ.
 #
 # An image built on this host is checked through its base images: the ones BuildKit recorded in
 # the image's provenance attestation (kept with the containerd image store, read with ctr), else
@@ -395,7 +398,8 @@ dock image inspect $image_ids > "$work/images.raw" || docker_failed "image inspe
 # shows it, its full form, the image the tag points to, the registry digests it was pulled as,
 # its platform, when it was built, its version label; for an image built here (no registry
 # digest) 1, and the local image it was built on as far as the layers tell (reference as shown,
-# full form, registry digests, when built); last the containers created from it (record
+# full form, registry digests, when built); the *_VERSION variables of its environment
+# (NAME=value, a space between them); last the containers created from it (record
 # separator between them; name, state, compose project, service, working directory,
 # configuration files and whether it runs an older image than the tag, group separator between
 # those). Containers created from a digest or an image ID go to $work/pinned.
@@ -425,6 +429,9 @@ LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_A
         else if (n == 4 && k[3] == "RepoTags" && $2 != "[") tags[i] = tags[i] " " $2
         else if (n == 4 && k[3] == "RepoDigests" && $2 != "[") digests[i] = digests[i] " " $2
         if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "org.opencontainers.image.version") label[i] = $2
+        # A version the image sets for its programs (PHP_VERSION=8.4.28), a fallback for the label.
+        if (n == 5 && k[3] == "Config" && k[4] == "Env" && $2 ~ /^[A-Za-z_][A-Za-z0-9_]*_VERSION=[^ ]+$/)
+            envv[i] = envv[i] (envv[i] == "" ? "" : " ") $2
         # docker compose labels the images it builds with its project.
         if (n == 5 && k[3] == "Config" && k[4] == "Labels" && k[5] == "com.docker.compose.project") built[i] = $2
         # An image starts with the layers of the image it was built on.
@@ -519,8 +526,8 @@ LC_ALL=C awk -F '\t' -v us="$us" -v rs="$rs" -v gs="$gs" -v work="$work" "$REF_A
             plat = (i != "") ? os[i] "/" arch[i] "/" variant[i] : ""
             printf "%s%s%s%s%s%s%s%s%s%s%s%s%s%s", shown[c], us, c, us, (i != "" ? id[i] : ""), us, dl, us, plat, us,
                 (i != "" ? substr(created[i], 1, 10) : ""), us, (i != "" ? label[i] : ""), us > (work "/refs.unsorted")
-            printf "%s%s%s%s%s%s%s%s%s%s%s\n", here, us, lb_shown, us, lb_canon, us, lb_dig, us, lb_created, us,
-                users[c] > (work "/refs.unsorted")
+            printf "%s%s%s%s%s%s%s%s%s%s%s%s%s\n", here, us, lb_shown, us, lb_canon, us, lb_dig, us, lb_created, us,
+                (i != "" ? envv[i] : ""), us, users[c] > (work "/refs.unsorted")
         }
     }' "$work/images.flat" "$work/containers"
 : >> "$work/refs.unsorted"
@@ -533,12 +540,14 @@ LC_ALL=C sort -t "$us" -k1,1 "$work/refs.unsorted" > "$work/refs"
 # One answer per line, fields separated by the unit separator (a tab would let read merge empty
 # fields): A <time> <trigger> of the run that asked; T <reference> <time> <state> <digest> <kind>
 # <reason> for a tag; P <digest> <platform> <image digest> <built> <version> for what a digest
-# holds for a platform; C <image digest> <built> <version label> from an image's configuration.
+# holds for a platform; D <image digest> <built> <version label> <*_VERSION variables> from an
+# image's configuration. C lines (the same without the variables, written before 11.3.0) are
+# accepted and not used, so that they are asked again.
 : > "$work/cache.old"
 if [ -f "$CACHE" ]
 then
     LC_ALL=C awk -F "$us" '
-        ($1 == "A" && NF == 3) || ($1 == "T" && NF == 7) || ($1 == "P" && NF == 6) || ($1 == "C" && NF == 4) { print; next }
+        ($1 == "A" && NF == 3) || ($1 == "T" && NF == 7) || ($1 == "P" && NF == 6) || ($1 == "C" && NF == 4) || ($1 == "D" && NF == 5) { print; next }
         { bad = 1 }
         END { exit bad }' "$CACHE" > "$work/cache.old" 2>/dev/null || : > "$work/cache.old"
 fi
@@ -925,19 +934,19 @@ EOF
     cache_put P "$3" "$4" "$p_pm" "$p_created" "$p_version"
 }
 
-# When the image $3 of repository $2 at registry $1 was built, and its version label, from its
-# configuration: c_created, c_version (both empty when they cannot be had; only shown, never
-# decisive).
+# When the image $3 of repository $2 at registry $1 was built, its version label and the *_VERSION
+# variables of its environment, from its configuration: c_created, c_version, c_env (all empty
+# when they cannot be had; only shown, never decisive).
 details()
 {
-    c_created=""; c_version=""
-    c_line=$(cache_get C "$3")
+    c_created=""; c_version=""; c_env=""
+    c_line=$(cache_get D "$3")
     if [ -n "$c_line" ]
     then
-        IFS=$us read -r _ _ c_created c_version <<EOF
+        IFS=$us read -r _ _ c_created c_version c_env <<EOF
 $c_line
 EOF
-        cache_put C "$3" "$c_created" "$c_version"
+        cache_put D "$3" "$c_created" "$c_version" "$c_env"
         return
     fi
     if [ "$asking" -eq 0 ] || ! can_ask "$1"
@@ -959,11 +968,12 @@ EOF
     [ "$s_state" = ok ] || return
     c_pick=$(flatten < "$work/body" 2>/dev/null | awk -F '\t' -v us="$us" '
         $1 == "created" { c = $2 } $1 == "config/Labels/org.opencontainers.image.version" { v = $2 }
-        END { print substr(c, 1, 10) us v }')
-    IFS=$us read -r c_created c_version <<EOF
+        $1 ~ /^config\/Env\/[0-9]+$/ && $2 ~ /^[A-Za-z_][A-Za-z0-9_]*_VERSION=[^ ]+$/ { e = e (e == "" ? "" : " ") $2 }
+        END { print substr(c, 1, 10) us v us e }')
+    IFS=$us read -r c_created c_version c_env <<EOF
 $c_pick
 EOF
-    cache_put C "$3" "$c_created" "$c_version"
+    cache_put D "$3" "$c_created" "$c_version" "$c_env"
 }
 
 # --- the verdicts --------------------------------------------------------------------------------
@@ -975,7 +985,7 @@ then
 fi
 
 n_update=0; n_unused=0; n_recreate=0; n_current=0; n_problem=0
-blocks_used=""; blocks_unused=""; unused_cmds=""; plain_cmds=""; not_checked=""; unasked=""
+blocks_used=""; plain_cmds=""; not_checked=""; unasked=""
 : > "$work/compose"
 
 add_not_checked()
@@ -1046,10 +1056,12 @@ $(printf 'rebuild %s with docker build --pull, then recreate %s with the options
 # of the digests $2, for platform $3: cmp_verdict (current, update, info, unasked or problem),
 # cmp_why, and for an update cmp_r_created and cmp_r_version (the registry image's build date and
 # version annotation, else from its configuration: cmp_r_label), cmp_l_created and cmp_l_version
-# (the same for the local one, from its index, when it has annotations).
+# (the same for the local one, from its index, when it has annotations). $4, the local side's
+# *_VERSION variables: when given and the registry image has no version annotation, its
+# configuration is read for its own (cmp_r_env).
 compare_ref()
 {
-    cmp_verdict=""; cmp_why=""; cmp_r_created=""; cmp_r_version=""; cmp_r_label=""
+    cmp_verdict=""; cmp_why=""; cmp_r_created=""; cmp_r_version=""; cmp_r_label=""; cmp_r_env=""
     cmp_l_created=""; cmp_l_version=""
     cmp_host=${1%%/*}
     cmp_rest=${1#*/}
@@ -1111,10 +1123,10 @@ compare_ref()
         current | update | info | unasked) ;;
         *) cmp_verdict=problem ;;
     esac
-    if [ "$cmp_verdict" = update ] && [ -z "$cmp_r_created" ]
+    if [ "$cmp_verdict" = update ] && { [ -z "$cmp_r_created" ] || { [ -z "$cmp_r_version" ] && [ -n "${4-}" ]; }; }
     then
         details "$cmp_api" "$cmp_repo" "$cmp_r_pm"
-        cmp_r_created=$c_created; cmp_r_label=$c_version
+        cmp_r_created=${cmp_r_created:-$c_created}; cmp_r_label=$c_version; cmp_r_env=$c_env
     fi
 }
 
@@ -1129,6 +1141,29 @@ version_change()
     then
         printf '%s -> %s' "$3" "$4"
     fi
+}
+
+# "A -> B" for the *_VERSION variables that both lists ($1 local, $2 registry; NAME=value, a
+# space between them) have with different values: once when they all change alike
+# (DOTNET_VERSION and ASPNET_VERSION 11.0.0 -> 11.0.1), else each with its name. Nothing when
+# none differs.
+env_change()
+{
+    LC_ALL=C awk -v l="$1" -v r="$2" 'BEGIN {
+        n = split(r, rv, " ")
+        for (i = 1; i <= n; i++) { e = index(rv[i], "="); rmap[substr(rv[i], 1, e - 1)] = substr(rv[i], e + 1) }
+        n = split(l, lv, " ")
+        for (i = 1; i <= n; i++) {
+            e = index(lv[i], "="); k = substr(lv[i], 1, e - 1); v = substr(lv[i], e + 1)
+            if (!(k in rmap)) continue
+            if (rmap[k] == v) continue
+            ch = v " -> " rmap[k]
+            nc++; chg[nc] = ch; nm[nc] = k
+            if (!(ch in seen)) { seen[ch] = 1; nd++ }
+        }
+        if (nd == 1) print chg[1]
+        else for (i = 1; i <= nc; i++) printf "%s%s %s%s", (i > 1 ? ", " : ""), nm[i], chg[i], (i == nc ? "\n" : "")
+    }'
 }
 
 # The images that BuildKit recorded as the base of image $1 (platform $2) when it built it: its
@@ -1245,7 +1280,7 @@ provenance()
 # base as shown, its full form (empty when pinned), the digest(s) it was built on, its platform,
 # and when the base was built (layers only).
 : > "$work/bases"
-while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created users <&3
+while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created env users <&3
 do
     [ "$here" = 1 ] || continue
     b_used=0
@@ -1265,11 +1300,15 @@ do
 done 3< "$work/refs"
 
 # The verdict for image $1 (full form) built here, from its bases: jb_verdict (rebuild, current,
-# info, unasked or problem), jb_why, and for a rebuild jb_title, jb_built and jb_extra.
+# info, unasked or problem), jb_why, and for a rebuild jb_title, jb_built and jb_extra, and the
+# first base with a newer image: jb_first_bshown, jb_first_bcanon, jb_first_change (its versions,
+# or empty). $2: the *_VERSION variables of the image, which it has from its bases unless its
+# Dockerfile sets them; compared with a base's where the base has no version annotation.
 judge_built()
 {
     jb_found=0; jb_title=""; jb_built=""; jb_extra=""; jb_problem=""; jb_unasked=0; jb_info=""
     jb_pinned=""; jb_checked=0; jb_open=""
+    jb_first_bshown=""; jb_first_bcanon=""; jb_first_change=""
     while IFS=$us read -r jb_c jb_s jb_u jb_src jb_bshown jb_bcanon jb_bdig jb_bplat jb_bcreated <&4
     do
         [ "$jb_c" = "$1" ] || continue
@@ -1280,12 +1319,17 @@ judge_built()
             continue
         fi
         jb_checked=1
-        compare_ref "$jb_bcanon" "$jb_bdig" "$jb_bplat"
+        compare_ref "$jb_bcanon" "$jb_bdig" "$jb_bplat" "${2-}"
         case $cmp_verdict in
             update)
                 jb_change=$(version_change "$cmp_l_version" "$cmp_r_version" "" "")
+                if [ -z "$jb_change" ] && [ -n "$cmp_r_env" ]
+                then
+                    jb_change=$(env_change "${2-}" "$cmp_r_env")
+                fi
                 if [ -z "$jb_title" ]
                 then
+                    jb_first_bshown=$jb_bshown; jb_first_bcanon=$jb_bcanon; jb_first_change=$jb_change
                     jb_title="base image $jb_bshown ${jb_change:-has a newer image}, rebuild"
                     jb_when=${cmp_l_created:-$jb_bcreated}
                     jb_built="base image built ${jb_when:-on an unknown date}"
@@ -1343,8 +1387,12 @@ judge_built()
     fi
 }
 
-built_unused_cmds=""
-while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created users <&3
+# The images with a newer version that no container uses, one line each for the list at the end:
+# full form, as shown, 1 (newer image in the registry) or 2 (built here on a base that has one),
+# the versions, and for 2 the full form of that base and the base as shown; last the images built
+# here on it.
+: > "$work/unused"
+while IFS=$us read -r shown canon tagid digests plat created label here lb_shown lb_canon lb_dig lb_created env users <&3
 do
     [ -n "$canon" ] || continue
     verdict=""; why=""; title=""; built=""; extra=""
@@ -1365,15 +1413,19 @@ do
         verdict=info; why="the image is no longer here"
     elif [ "$here" = 1 ]
     then
-        judge_built "$canon"
+        judge_built "$canon" "$env"
         verdict=$jb_verdict; why=$jb_why
         title=$jb_title; built=$jb_built; extra=$jb_extra
     else
-        compare_ref "$canon" "$digests" "$plat"
+        compare_ref "$canon" "$digests" "$plat" "$env"
         verdict=$cmp_verdict; why=$cmp_why
         if [ "$verdict" = update ]
         then
             title=$(version_change "$cmp_l_version" "$cmp_r_version" "$label" "$cmp_r_label")
+            if [ -z "$title" ] && [ -n "$cmp_r_env" ]
+            then
+                title=$(env_change "$env" "$cmp_r_env")
+            fi
             title=${title:-newer image in the registry}
             built="local image built ${created:-on an unknown date}"
             if [ -n "$cmp_r_created" ]
@@ -1422,23 +1474,11 @@ do
 "
         else
             n_unused=$((n_unused + 1))
-            if [ -n "$base_of" ]
-            then
-                block="$block$(printf 'used by no container, base of %s (not in use either)\n' "$base_of" | wrap_entry '    ')
-"
-            else
-                block="$block    used by no container
-"
-            fi
-            blocks_unused="$blocks_unused$block"
             if [ "$newer" = 2 ]
             then
-                built_unused_cmds="$built_unused_cmds$(command_lines '    ' "docker image rm $(shell_word "$shown")")
-"
+                printf '%s\n' "$canon$us$shown${us}2$us${jb_first_change:-newer base image in the registry}$us$jb_first_bcanon$us$jb_first_bshown$us$base_of" >> "$work/unused"
             else
-                unused_cmds="$unused_cmds$(command_lines '    ' "docker pull $(shell_word "$shown")")
-$(command_lines '    ' "docker image rm $(shell_word "$shown")")
-"
+                printf '%s\n' "$canon$us$shown${us}1$us$title$us$us$us$base_of" >> "$work/unused"
             fi
         fi
     fi
@@ -1519,6 +1559,55 @@ then
     done
 fi
 
+# The images not in use, one line each, and one command that removes them all. A pulled image
+# that is the base an unused build names is shown on that build's line rather than on its own.
+unused_block=""
+if [ -s "$work/unused" ]
+then
+    LC_ALL=C awk -F "$us" -v us="$us" '
+        FNR == NR { if ($3 == 1) pulled[$1] = $2; next }
+        $3 == 2 && ($5 in pulled) && !done_[$5]++ { print $5 us pulled[$5] }' "$work/unused" "$work/unused" > "$work/folded"
+    rm_words=""
+    while IFS=$us read -r x_canon x_shown x_newer x_change x_bcanon x_bshown x_base_of <&3
+    do
+        x_fold=""
+        if [ "$x_newer" = 1 ]
+        then
+            # Shown with the build it is the base of.
+            if [ -n "$(awk -F "$us" -v c="$x_canon" '$1 == c { print 1; exit }' "$work/folded")" ]
+            then
+                continue
+            fi
+            x_line="$x_shown: $x_change${x_base_of:+ (base of $x_base_of)}"
+        else
+            if [ -n "$x_bcanon" ]
+            then
+                x_fold=$(awk -F "$us" -v c="$x_bcanon" '$1 == c { print $2; exit }' "$work/folded")
+            fi
+            if [ -n "$x_fold" ]
+            then
+                x_line="$x_shown and its base $x_fold: $x_change"
+            else
+                x_line="$x_shown (built on $x_bshown): $x_change"
+            fi
+        fi
+        unused_block="$unused_block$(printf '%s\n' "$x_line" | wrap_entry '    ')
+"
+        for x_word in "$x_shown" $x_fold
+        do
+            x_word=$(shell_word "$x_word")
+            case " $rm_words " in
+                *" $x_word "*) ;;
+                *) rm_words="$rm_words $x_word" ;;
+            esac
+        done
+    done 3< "$work/unused"
+    unused_block="  not in use:
+$unused_block  remove them, or update them before they are used again:
+$(command_lines '    ' "docker image rm$rm_words")
+"
+fi
+
 if [ -n "$unasked" ]
 then
     not_checked="$not_checked$(printf 'not asked yet: %s; the registries are asked after apt update and by hand\n' "${unasked#, }" | wrap_entry '    ')
@@ -1542,22 +1631,18 @@ body=""
 if [ "$total" -gt 0 ]
 then
     color=$orange
-    heading="Docker image updates: $total"
-    if [ "$n_unused" -gt 0 ]
+    # "1, 4 not in use": the images in use first, the ones no container uses after them.
+    n_used=$((total - n_unused))
+    if [ "$n_unused" -eq 0 ]
     then
-        heading="$heading ($n_unused not in use)"
-    fi
-    body="$blocks_used$blocks_unused$compose_block$plain_cmds"
-    if [ -n "$unused_cmds" ]
+        heading="Docker image updates: $total"
+    elif [ "$n_used" -eq 0 ]
     then
-        body="$body  pull the images not in use, or remove them:
-$unused_cmds"
+        heading="Docker image updates: $n_unused not in use"
+    else
+        heading="Docker image updates: $n_used, $n_unused not in use"
     fi
-    if [ -n "$built_unused_cmds" ]
-    then
-        body="$body  images built here, not in use: rebuild (docker build --pull) or remove
-$built_unused_cmds"
-    fi
+    body="$blocks_used$compose_block$plain_cmds$unused_block"
 elif [ "$n_problem" -gt 0 ]
 then
     color=$orange
